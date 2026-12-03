@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../lib/api';
+import OfferLetterCard from '../components/offerLetter/OfferLetterCard';
 import { isNonComplianceClient, isStatutoryOnboardingField } from '../lib/clientType';
 
 const TEN_DIGIT_REGEX = /^\d{10}$/;
@@ -401,6 +402,8 @@ export default function OnboardingStatusPage() {
                 Refresh Status
               </button>
             </section>
+
+            <OfferLetterCard mobile={mobile} employeeId={employeeId} sessionToken={sessionToken} />
 
             {String(form?.review_status ?? '').trim() === 'CORRECTION_REQUESTED' &&
               groupedRejectedFields.length > 0 && (

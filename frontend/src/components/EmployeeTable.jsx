@@ -4,6 +4,8 @@ import {
   resolveEmployeeStatusLabel,
 } from '../lib/employeeStatusBadge';
 import { formatDesignationLabel } from '../lib/formatLabels';
+import KycVerificationBadge from './KycVerificationBadge';
+import OfferLetterCell from './offerLetter/OfferLetterCell';
 
 function formatPayAmount(payType, period, value) {
   if (value === null || value === undefined || value === '') return '-';
@@ -86,6 +88,9 @@ export default function EmployeeTable({
   remarksForRow = null,
   canEditMobileForRow = null,
   onEditMobile = null,
+  showOfferLetter = false,
+  offerLetterClientId = null,
+  onOfferLetterChanged = null,
 }) {
   const joiningStatusLabel = (row) => {
     const status = String(row.joining_status ?? '').trim().toUpperCase();
@@ -200,6 +205,9 @@ export default function EmployeeTable({
             )}
             {showSalaryAction && (
               <th className={`${thSticky} min-w-[10rem] px-4 py-2 text-left font-medium`}>Salary</th>
+            )}
+            {showOfferLetter && (
+              <th className={`${thSticky} min-w-[13rem] px-4 py-2 text-left font-medium`}>Offer Letter</th>
             )}
             {showJoiningStatus && (
               <th className={`${thSticky} min-w-[28rem] whitespace-nowrap px-4 py-2 text-left font-medium`}>
@@ -323,6 +331,16 @@ export default function EmployeeTable({
                     >
                       {formatEmployeeStatusLabel(statusLabel)}
                     </span>
+                    {/* Only non-standard verification is flagged; API-verified rows stay clean. */}
+                    {['pan', 'bank'].map((doc) => {
+                      const type = r.form_kyc_verification?.[doc];
+                      if (type !== 'UNVERIFIED' && type !== 'PM') return null;
+                      return (
+                        <div key={doc} className="mt-1">
+                          <KycVerificationBadge type={type} doc={doc} compact withDocName />
+                        </div>
+                      );
+                    })}
                   </td>
                 )}
                 {showDateColumn && (
@@ -444,6 +462,11 @@ export default function EmployeeTable({
                         </button>
                       );
                     })()}
+                  </td>
+                )}
+                {showOfferLetter && (
+                  <td className="border-b border-slate-100 px-4 py-3">
+                    <OfferLetterCell row={r} clientId={offerLetterClientId} onChanged={onOfferLetterChanged} />
                   </td>
                 )}
                 {showJoiningStatus && (

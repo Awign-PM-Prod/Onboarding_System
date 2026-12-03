@@ -24,6 +24,7 @@ export const CLIENT_CSV_HEADERS = [
   'insurance_applicable',
   'insurance_name',
   'insurance_amount',
+  'gratuity_applicable',
   'designations',
   'zone_dependency',
   'cushion_type',
@@ -312,6 +313,7 @@ export function csvRowToClientForm(row, programManagers = []) {
     insurance_applicable: insuranceApplicable,
     insurance_name: insuranceApplicable ? cell(row, 'insurance_name') : '',
     insurance_amount: insuranceApplicable ? cell(row, 'insurance_amount') : '',
+    gratuity_applicable: parseBool(cell(row, 'gratuity_applicable'), false),
     require_license_upload: parseBool(cell(row, 'require_license_upload'), true),
     require_qualification_certificate_upload: parseBool(
       cell(row, 'require_qualification_certificate_upload'),
@@ -354,6 +356,7 @@ export function buildClientTemplateCsv() {
     insurance_applicable: 'false',
     insurance_name: '',
     insurance_amount: '',
+    gratuity_applicable: 'false',
     designations: 'Technician:SKILLED;Supervisor:SEMI_SKILLED',
     zone_dependency: 'false',
     cushion_type: '',
@@ -429,6 +432,7 @@ export function clientToExportRow(client, programManagerEmail = '') {
     insurance_applicable: boolStr(client?.insurance_applicable),
     insurance_name: client?.insurance_name ?? '',
     insurance_amount: client?.insurance_amount ?? '',
+    gratuity_applicable: boolStr(Boolean(client?.gratuity_applicable)),
     designations: encodeDesignations(client?.designations),
     zone_dependency: boolStr(Boolean(client?.zone_dependency)),
     cushion_type:

@@ -106,3 +106,16 @@ By default, leave `VITE_API_BASE_URL` empty. Browser requests use same-origin pa
 Auth also goes through the API (`POST /api/auth/login`, `/api/auth/refresh`, `/api/auth/logout`).
 
 Avoid setting `VITE_API_BASE_URL` to `/api` or `https://.../api`; older builds with that value generated requests like `/api/api/me`.
+
+## 6) Offer letters (migration, seed, email function)
+
+Offer letters are generated from a Word template and turned into a PDF **inside the backend, in pure JavaScript** (mammoth reads the .docx, pdfmake draws the PDF). No LibreOffice, no extra container, no change to the Docker setup. The PDF keeps the template's content and structure (bold/italic/underline, alignment, tables, images, page breaks, "(i)" clause labels) and draws the Awign letterhead (logo + office addresses) on every page; exact Word spacing, fonts and Word headers/footers are not reproduced.
+
+One-time setup, in this order:
+
+1. **Database:** apply `supabase/migrations/20261202120000_job_app_form_kyc_name_mismatch.sql`, then `supabase/migrations/20261203120000_offer_letters.sql` (tables `offer_letter_templates`, `offer_letters`, function `create_offer_letter`, private bucket `offer-letters`, `clients.gratuity_applicable`, Mail Tracker types).
+2. **Email attachments:** redeploy the mailer edge function: `npx supabase functions deploy send-attendance-email`. **Do this before deploying the backend**: the old function silently drops attachments, so offer emails would go out without the PDF while still being logged as sent.
+3. **Seed template v1:** from `backend/` with `.env` pointing at the same project: `node scripts/seed-offer-letter-template.mjs` (skips if a template already exists). Super Admin can upload newer versions under **Offer Letter Template**.
+4. **Deploy:** `docker compose up -d --build` as usual.
+
+Smoke checks (from `backend/`): `npm run smoke:salary`, `npm run smoke:offer-rules`, `npm run smoke:offer-template`, `npm run smoke:offer-pdf`, `npm run smoke:offer-emails`, `npm run smoke:offer-service`.

@@ -1,4 +1,16 @@
 import { Router } from 'express';
+import multer from 'multer';
+import {
+  OFFER_LETTER_PLACEHOLDERS,
+  SAMPLE_OFFER_LETTER_VALUES
+} from '../utils/offerLetterRules.js';
+import {
+  fillTemplate,
+  scanTemplatePlaceholders,
+  validateTemplatePlaceholders
+} from '../utils/offerLetterTemplate.js';
+import { docxToPdf } from '../utils/offerLetterPdf.js';
+import { DOCX_MIME, OFFER_LETTER_BUCKET, templateObjectPath } from '../utils/offerLetterStorage.js';
 import { supabaseAdmin } from '../supabase.js';
 import { requireRole } from '../middleware/requireRole.js';
 import { INDIAN_STATES, normalizeIndianState } from '../utils/indianStates.js';
@@ -608,8 +620,8 @@ function parseMailTrackerFilters(query) {
   if (fromRaw && toRaw && fromRaw > toRaw) {
     return { error: 'from must be on or before to.' };
   }
-  if (mailType && !['onboarding', 'staff_invite'].includes(mailType)) {
-    return { error: 'mail_type must be onboarding or staff_invite.' };
+  if (mailType && !['onboarding', 'staff_invite', 'offer_letter', 'offer_letter_signed'].includes(mailType)) {
+    return { error: 'mail_type must be onboarding, staff_invite, offer_letter or offer_letter_signed.' };
   }
   if (sendKind && !['send', 'resend'].includes(sendKind)) {
     return { error: 'send_kind must be send or resend.' };
@@ -649,7 +661,9 @@ router.get('/mail-tracker/stats', async (req, res, next) => {
 
     const by_type = {
       onboarding: emptyMailTypeStats(),
-      staff_invite: emptyMailTypeStats()
+      staff_invite: emptyMailTypeStats(),
+      offer_letter: emptyMailTypeStats(),
+      offer_letter_signed: emptyMailTypeStats()
     };
     const by_status = { sent: 0, failed: 0, skipped: 0 };
     let total = 0;
@@ -1841,6 +1855,178 @@ router.put('/leave-config-rules', async (req, res, next) => {
     if (err.status) {
       return res.status(err.status).json({ error: err.message, details: err.details });
     }
+    next(err);
+  }
+});
+
+// ---------- Offer letter templates ----------
+
+const OFFER_TEMPLATE_MAX_BYTES = 5 * 1024 * 1024;
+const offerTemplateUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: OFFER_TEMPLATE_MAX_BYTES }
+});
+
+function handleOfferTemplateUpload(req, res, next) {
+  offerTemplateUpload.single('file')(req, res, (err) => {
+    if (err?.code === 'LIMIT_FILE_SIZE') return res.status(400).json({ error: 'Template must be 5 MB or smaller' });
+    if (err) return next(err);
+    return next();
+  });
+}
+
+async function loadOfferTemplate(id) {
+  const { data, error } = await supabaseAdmin.from('offer_letter_templates').select('*').eq('id', id).maybeSingle();
+  if (error) throw error;
+  return data ?? null;
+}
+
+async function downloadOfferTemplate(row) {
+  const { data, error } = await supabaseAdmin.storage.from(OFFER_LETTER_BUCKET).download(row.docx_path);
+  if (error || !data) throw new Error(`Could not read template v${row.version}`);
+  return Buffer.from(await data.arrayBuffer());
+}
+
+router.get('/offer-letter-templates', async (_req, res, next) => {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from('offer_letter_templates')
+      .select('id, version, is_active, placeholders, original_filename, uploaded_by, uploaded_at, activated_at')
+      .order('version', { ascending: false });
+    if (error) throw error;
+    const userIds = [...new Set((data ?? []).map((t) => t.uploaded_by).filter(Boolean))];
+    let names = new Map();
+    if (userIds.length) {
+      const { data: users, error: uErr } = await supabaseAdmin.from('users').select('id, name').in('id', userIds);
+      if (uErr) throw uErr;
+      names = new Map((users ?? []).map((u) => [u.id, u.name ?? null]));
+    }
+    res.json({
+      templates: (data ?? []).map((t) => ({ ...t, uploaded_by_name: t.uploaded_by ? names.get(t.uploaded_by) ?? null : null })),
+      placeholders: OFFER_LETTER_PLACEHOLDERS
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/offer-letter-templates', handleOfferTemplateUpload, async (req, res, next) => {
+  try {
+    const file = req.file;
+    const name = String(file?.originalname ?? '');
+    if (!file || !/\.docx$/i.test(name)) {
+      return res.status(400).json({ error: 'Upload a .docx file' });
+    }
+    let placeholders;
+    try {
+      placeholders = await scanTemplatePlaceholders(file.buffer);
+    } catch {
+      return res.status(400).json({ error: 'Could not read this file as a Word (.docx) document' });
+    }
+    const check = validateTemplatePlaceholders(placeholders);
+    if (!check.ok) {
+      const parts = [];
+      if (check.unknown.length) parts.push(`Unknown placeholders: ${check.unknown.map((n) => `{{${n}}}`).join(', ')}`);
+      if (check.missingRequired.length) parts.push(`Missing required placeholders: ${check.missingRequired.map((n) => `{{${n}}}`).join(', ')}`);
+      return res.status(422).json({ error: parts.join('. '), details: { unknown: check.unknown, missingRequired: check.missingRequired } });
+    }
+    const { data: latest, error: latestErr } = await supabaseAdmin
+      .from('offer_letter_templates')
+      .select('version')
+      .order('version', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (latestErr) throw latestErr;
+    const version = (latest?.version ?? 0) + 1;
+    const path = templateObjectPath(version);
+    const { error: upErr } = await supabaseAdmin.storage
+      .from(OFFER_LETTER_BUCKET)
+      .upload(path, file.buffer, { contentType: DOCX_MIME, upsert: false });
+    if (upErr) throw upErr;
+    const { data: row, error: insErr } = await supabaseAdmin
+      .from('offer_letter_templates')
+      .insert({
+        version,
+        docx_path: path,
+        placeholders,
+        original_filename: name,
+        is_active: false,
+        uploaded_by: req.user.id
+      })
+      .select('id, version, is_active, placeholders, original_filename, uploaded_at')
+      .single();
+    if (insErr) {
+      await supabaseAdmin.storage.from(OFFER_LETTER_BUCKET).remove([path]);
+      if (insErr.code === '23505') return res.status(409).json({ error: 'Another template was uploaded at the same time — try again' });
+      throw insErr;
+    }
+    await logOrgActivityFromReq(req, {
+      action: 'OFFER_LETTER_TEMPLATE_UPLOADED',
+      entityType: 'offer_letter_templates',
+      entityId: row.id,
+      summary: `Uploaded offer letter template v${version}`,
+      metadata: { version, original_filename: name, placeholders }
+    });
+    res.status(201).json(row);
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/offer-letter-templates/:id/preview', async (req, res, next) => {
+  try {
+    const row = await loadOfferTemplate(req.params.id);
+    if (!row) return res.status(404).json({ error: 'Template not found' });
+    const docx = await downloadOfferTemplate(row);
+    const pdf = await docxToPdf(await fillTemplate(docx, SAMPLE_OFFER_LETTER_VALUES));
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="offer-letter-v${row.version}-preview.pdf"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(pdf);
+  } catch (err) {
+    if (err?.statusCode) return res.status(err.statusCode).json({ error: err.message });
+    next(err);
+  }
+});
+
+router.post('/offer-letter-templates/:id/activate', async (req, res, next) => {
+  try {
+    const row = await loadOfferTemplate(req.params.id);
+    if (!row) return res.status(404).json({ error: 'Template not found' });
+    if (!row.is_active) {
+      const { error: offErr } = await supabaseAdmin
+        .from('offer_letter_templates')
+        .update({ is_active: false })
+        .eq('is_active', true);
+      if (offErr) throw offErr;
+      const { error: onErr } = await supabaseAdmin
+        .from('offer_letter_templates')
+        .update({ is_active: true, activated_by: req.user.id, activated_at: new Date().toISOString() })
+        .eq('id', row.id);
+      if (onErr) throw onErr;
+      await logOrgActivityFromReq(req, {
+        action: 'OFFER_LETTER_TEMPLATE_ACTIVATED',
+        entityType: 'offer_letter_templates',
+        entityId: row.id,
+        summary: `Activated offer letter template v${row.version}`,
+        metadata: { version: row.version }
+      });
+    }
+    res.json({ ok: true, id: row.id, version: row.version });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.get('/offer-letter-templates/:id/download', async (req, res, next) => {
+  try {
+    const row = await loadOfferTemplate(req.params.id);
+    if (!row) return res.status(404).json({ error: 'Template not found' });
+    const docx = await downloadOfferTemplate(row);
+    res.setHeader('Content-Type', DOCX_MIME);
+    res.setHeader('Content-Disposition', `attachment; filename="offer-letter-v${row.version}.docx"`);
+    res.send(docx);
+  } catch (err) {
     next(err);
   }
 });

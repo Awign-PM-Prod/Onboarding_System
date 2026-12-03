@@ -26,6 +26,19 @@ function wrapHtml(inner: string) {
   `.trim();
 }
 
+type Attachment = { filename: string; content: string };
+
+/** Optional per-recipient attachments: [{ filename, content (base64) }]. Malformed entries are dropped. */
+function parseAttachments(raw: unknown): Attachment[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((item) => ({
+      filename: String((item as Record<string, unknown>)?.filename ?? "").trim(),
+      content: String((item as Record<string, unknown>)?.content ?? "").trim(),
+    }))
+    .filter((a) => a.filename && a.content);
+}
+
 function parseCopyEmails(raw: unknown, exclude: Set<string>): string[] {
   const values = Array.isArray(raw)
     ? raw
@@ -82,6 +95,7 @@ serve(async (req) => {
         text: String(raw?.text ?? "").trim(),
         cc,
         bcc: parseCopyEmails(raw?.bcc, exclude),
+        attachments: parseAttachments(raw?.attachments),
       };
     })
     .filter((r) => r.email);
@@ -108,6 +122,7 @@ serve(async (req) => {
         };
         if (recipient.cc.length > 0) payload.cc = recipient.cc;
         if (recipient.bcc.length > 0) payload.bcc = recipient.bcc;
+        if (recipient.attachments.length > 0) payload.attachments = recipient.attachments;
         const resp = await fetch(RESEND_API_URL, {
           method: "POST",
           headers: {

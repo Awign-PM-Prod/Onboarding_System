@@ -5,7 +5,7 @@ const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
 
-const KYC_KINDS = ["aadhaar_front", "aadhaar_back", "pan_card", "pf_uan_face_auth"] as const;
+const KYC_KINDS = ["aadhaar_front", "aadhaar_back", "pan_card", "pf_uan_face_auth", "bank_passbook"] as const;
 type KycKind = (typeof KYC_KINDS)[number];
 
 type RequestBody = {
@@ -28,6 +28,8 @@ type ValidationResult = {
     aadhaar_number: string | null;
     pan_number: string | null;
     uan_number: string | null;
+    account_number: string | null;
+    ifsc_code: string | null;
     full_name: string | null;
   };
   matches: {
@@ -105,7 +107,7 @@ function buildPrompt(
     "Return JSON only, no markdown.",
     "If text is unreadable/blurry/glare/cropped, include warning.",
     "Never invent values. Use null if unsure.",
-    "Allowed detected_kind values: aadhaar_front, aadhaar_back, pan_card, pf_uan_face_auth, other.",
+    "Allowed detected_kind values: aadhaar_front, aadhaar_back, pan_card, pf_uan_face_auth, bank_passbook, other.",
   ];
 
   const kindRules =
@@ -126,6 +128,15 @@ function buildPrompt(
               "Expected: PAN card image.",
               "If image looks like Aadhaar front/back, a UAN/EPFO screenshot, or a non-PAN doc, set is_expected_kind false and warn.",
             ]
+          : kind === "bank_passbook"
+            ? [
+                "Expected: bank passbook front page, cancelled cheque, or bank statement header.",
+                "Read the account holder name exactly as printed (keep prefixes like MR/MRS out of full_name).",
+                "Read the bank account number (digits only) into extracted.account_number.",
+                "Read the 11-character IFSC code into extracted.ifsc_code.",
+                "Do NOT treat Customer ID / CIF, MICR code, phone numbers, or Aadhaar digits as the account number.",
+                "If the image is Aadhaar, PAN, or not a bank document, set is_expected_kind false and warn.",
+              ]
           : [
               "Expected: PF UAN confirmation screenshot or document photo that clearly shows the Universal Account Number (UAN).",
               "Accept any of these layouts: EPFO member portal, UMANG, UAN generated/activated success popup, face authentication success, UAN card, PF passbook, or similar.",
@@ -144,7 +155,7 @@ function buildPrompt(
   const outputSchema = [
     "Output shape:",
     "{",
-    '  "detected_kind": "aadhaar_front|aadhaar_back|pan_card|pf_uan_face_auth|other",',
+    '  "detected_kind": "aadhaar_front|aadhaar_back|pan_card|pf_uan_face_auth|bank_passbook|other",',
     '  "is_expected_kind": true|false,',
     '  "quality_ok": true|false,',
     '  "confidence": 0..1,',
@@ -153,6 +164,8 @@ function buildPrompt(
     '    "aadhaar_number": "12 digits or null",',
     '    "pan_number": "ABCDE1234F or null",',
     '    "uan_number": "12 digits or null",',
+    '    "account_number": "bank account digits or null",',
+    '    "ifsc_code": "ABCD0123456 or null",',
     '    "full_name": "string or null"',
     "  }",
     "}",
@@ -175,6 +188,8 @@ function normalizeResult(
   const extractedAadhaar = normalizeDigits(extractedRaw.aadhaar_number).slice(0, 12) || "";
   const extractedPan = normalizePan(extractedRaw.pan_number).slice(0, 10) || "";
   const extractedUan = normalizeDigits(extractedRaw.uan_number).slice(0, 12) || "";
+  const extractedAccount = normalizeDigits(extractedRaw.account_number).slice(0, 18) || "";
+  const extractedIfsc = normalizePan(extractedRaw.ifsc_code).slice(0, 11) || "";
   const extractedName = String(extractedRaw.full_name ?? "").trim();
 
   let detectedKind = parseDetectedKind(String(parsed.detected_kind ?? "").trim());
@@ -231,6 +246,8 @@ function normalizeResult(
       aadhaar_number: extractedAadhaar || null,
       pan_number: extractedPan || null,
       uan_number: extractedUan || null,
+      account_number: extractedAccount || null,
+      ifsc_code: extractedIfsc || null,
       full_name: extractedName || null,
     },
     matches: {
@@ -260,7 +277,7 @@ serve(async (req) => {
   if (!kind) {
     console.warn("[kyc-document-validate] invalid kind", { kind: body.kind ?? null });
     return json(400, {
-      error: "kind must be one of aadhaar_front, aadhaar_back, pan_card, pf_uan_face_auth",
+      error: "kind must be one of aadhaar_front, aadhaar_back, pan_card, pf_uan_face_auth, bank_passbook",
     });
   }
 

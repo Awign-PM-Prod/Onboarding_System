@@ -1,4 +1,13 @@
 import Papa from 'papaparse';
+import { KYC_VERIFICATION_TYPE_LABEL, kycVerificationType } from './utils/kycNameMismatch.js';
+
+function kycVerificationCell(form, doc) {
+  const type = kycVerificationType(form, doc);
+  if (!type) return 'Not verified';
+  const label = KYC_VERIFICATION_TYPE_LABEL[type];
+  const at = type === 'PM' ? form?.[`kyc_${doc}_pm_verified_at`] : null;
+  return at ? `${label} (${String(at).slice(0, 10)})` : label;
+}
 
 /** Form fields aligned with PM response modal (EmployeeFormResponseModal ORDERED_FIELDS) plus related columns. */
 export const JOB_APP_FORM_EXPORT_FIELDS = [
@@ -162,6 +171,8 @@ export function buildJobAppFormExportRow(employee, form) {
   for (const field of JOB_APP_FORM_EXPORT_FIELDS) {
     row[columnLabel(field)] = formatExportCellValue(field, form?.[field]);
   }
+  row['PAN Verification'] = form ? kycVerificationCell(form, 'pan') : '';
+  row['Bank Verification'] = form ? kycVerificationCell(form, 'bank') : '';
 
   return row;
 }

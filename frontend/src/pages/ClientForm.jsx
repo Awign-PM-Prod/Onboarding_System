@@ -50,6 +50,7 @@ const emptyForm = {
   approver_pm_id: '',
   client_type: CLIENT_TYPE_COMPLIANCE,
   insurance_applicable: false,
+  gratuity_applicable: false,
   insurance_name: '',
   insurance_amount: '',
   require_license_upload: true,
@@ -150,6 +151,7 @@ export default function ClientForm() {
           approver_pm_id: found.approver_pm_id || '',
           client_type: clientTypeOrDefault(found.client_type),
           insurance_applicable: found.insurance_applicable,
+          gratuity_applicable: found.gratuity_applicable === true,
           insurance_name: found.insurance_name ?? '',
           insurance_amount: found.insurance_amount != null
             ? String(Math.round(Number(found.insurance_amount)))
@@ -765,6 +767,28 @@ export default function ClientForm() {
               </Field>
             </div>
           )}
+
+          <Field label="Gratuity Applicable">
+            <div className="flex gap-4 text-sm">
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="radio"
+                  checked={form.gratuity_applicable === true}
+                  onChange={() => set({ gratuity_applicable: true })}
+                />
+                Yes
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="radio"
+                  checked={form.gratuity_applicable === false}
+                  onChange={() => set({ gratuity_applicable: false })}
+                />
+                No
+              </label>
+            </div>
+            <p className="mt-1 text-xs text-slate-500">Adds 4.81% of Basic to CTC when offer letters calculate CTC from Net Pay.</p>
+          </Field>
 
           <div className="rounded-lg border border-slate-200 bg-slate-50 p-5 space-y-5">
             <h2 className="text-base font-semibold text-slate-900">Wage settings</h2>

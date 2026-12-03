@@ -217,6 +217,10 @@ function validateClientPayload(body) {
   if (typeof body.require_license_upload !== 'boolean') {
     errors.require_license_upload = 'must be boolean';
   }
+  if (body.gratuity_applicable !== undefined && body.gratuity_applicable !== null
+      && typeof body.gratuity_applicable !== 'boolean') {
+    errors.gratuity_applicable = 'must be boolean';
+  }
   if (normalizeClientType(body.client_type) === undefined) {
     errors.client_type = `must be one of ${CLIENT_TYPES.join(', ')}`;
   }
@@ -326,6 +330,10 @@ function buildClientCorePayload(body, { includeCreatedBy = false, createdBy, pro
   if (!cushion.error) {
     payload.cushion_type = cushion.cushion_type;
     payload.cushion_value = cushion.cushion_value;
+  }
+  // Only written when sent, so partial client updates (e.g. policy page) keep the stored value.
+  if (typeof body.gratuity_applicable === 'boolean') {
+    payload.gratuity_applicable = body.gratuity_applicable;
   }
   if (includeCreatedBy) payload.created_by = createdBy;
   return payload;

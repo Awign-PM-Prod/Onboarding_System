@@ -147,12 +147,12 @@ async function uploadRequest(path, formData, timeoutMs = REQUEST_TIMEOUT_MS) {
   return body;
 }
 
-async function fileRequest(path, options = {}) {
+async function fileRequest(path, options = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
   const headers = {
     ...(await authHeader()),
     ...(options.headers || {})
   };
-  const res = await fetchWithTimeout(apiUrl(path), { ...options, headers });
+  const res = await fetchWithTimeout(apiUrl(path), { ...options, headers }, timeoutMs);
   if (!res.ok) {
     const text = await res.text();
     let message = `Request failed (${res.status})`;
@@ -602,6 +602,32 @@ export const api = {
     q.set('session_token', sessionToken);
     return request(`/api/public/onboarding/status?${q.toString()}`);
   },
+  // Offer letter (employee, status session)
+  getPublicOfferLetter: ({ mobile, employeeId, sessionToken }) => {
+    const q = new URLSearchParams();
+    q.set('mobile', mobile);
+    if (employeeId) q.set('employee_id', employeeId);
+    q.set('session_token', sessionToken);
+    return request(`/api/public/onboarding/offer-letter?${q.toString()}`);
+  },
+  sendOfferLetterSignOtp: ({ mobile, employeeId, sessionToken }) =>
+    request('/api/public/onboarding/offer-letter/sign/send-otp', {
+      method: 'POST',
+      body: JSON.stringify({ mobile, employee_id: employeeId || null, session_token: sessionToken })
+    }),
+  signOfferLetter: ({ mobile, employeeId, sessionToken, otp, consent, signatureMethod, signaturePng }) =>
+    request('/api/public/onboarding/offer-letter/sign', {
+      method: 'POST',
+      body: JSON.stringify({
+        mobile,
+        employee_id: employeeId || null,
+        session_token: sessionToken,
+        otp,
+        consent,
+        signature_method: signatureMethod,
+        signature_png: signaturePng
+      })
+    }, 120000),
   getJobAppForm: ({ mobile, employeeId }) => {
     const q = new URLSearchParams();
     q.set('mobile', mobile);
@@ -707,6 +733,31 @@ export const api = {
     const qs = q.toString();
     return request(`/api/super-admin/mail-tracker${qs ? `?${qs}` : ''}`);
   },
+  // Offer letter templates (Super Admin)
+  listOfferLetterTemplates: () => request('/api/super-admin/offer-letter-templates'),
+  uploadOfferLetterTemplate: (file) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return uploadRequest('/api/super-admin/offer-letter-templates', fd, 120000);
+  },
+  activateOfferLetterTemplate: (id) =>
+    request(`/api/super-admin/offer-letter-templates/${encodeURIComponent(id)}/activate`, { method: 'POST' }),
+  previewOfferLetterTemplate: (id) =>
+    fileRequest(`/api/super-admin/offer-letter-templates/${encodeURIComponent(id)}/preview`, {}, 120000),
+  downloadOfferLetterTemplate: (id) =>
+    fileRequest(`/api/super-admin/offer-letter-templates/${encodeURIComponent(id)}/download`),
+  // Offer letters (PM / PL / Super Admin)
+  getOfferLetterPreview: ({ employeeId, clientId }) =>
+    request(`/api/employees/${encodeURIComponent(employeeId)}/offer-letter/preview?client_id=${encodeURIComponent(clientId)}`, {}, 120000),
+  getOfferLetterPreviewPdf: ({ employeeId, clientId }) =>
+    fileRequest(`/api/employees/${encodeURIComponent(employeeId)}/offer-letter/preview.pdf?client_id=${encodeURIComponent(clientId)}`, {}, 120000),
+  sendOfferLetter: ({ employeeId, clientId, expectedCurrentId = null }) =>
+    request(`/api/employees/${encodeURIComponent(employeeId)}/offer-letter/send`, {
+      method: 'POST',
+      body: JSON.stringify({ client_id: clientId, expected_current_id: expectedCurrentId })
+    }, 120000),
+  getOfferLetter: ({ employeeId, clientId }) =>
+    request(`/api/employees/${encodeURIComponent(employeeId)}/offer-letter?client_id=${encodeURIComponent(clientId)}`),
   listSuperAdminSalaryMinimums: () => request('/api/super-admin/salary-minimums'),
   saveSuperAdminSalaryMinimums: (items) =>
     request('/api/super-admin/salary-minimums', {

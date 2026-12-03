@@ -5,10 +5,23 @@ import { supabaseAdmin } from '../supabase.js';
 import { compressKycImageBuffer } from '../utils/kycImageCompress.js';
 import { namesLikelyMatch } from '../utils/nameMatch.js';
 import {
+  KYC_STATUS_NAME_MISMATCH,
+  KYC_STATUS_VERIFIED,
+  clearedBankMismatchFields,
+  clearedPanMismatchFields,
+  isImageStorageUrl,
+  kycDocStatus,
+  kycUnverifiedDocs,
+  maskTail,
+  stripInternalKycReviewFields,
+} from '../utils/kycNameMismatch.js';
+import {
   clientTypeOrDefault,
   isNonComplianceClient
 } from '../utils/clientType.js';
 import { invokeResendEmail } from '../utils/sendEmail.js';
+import { assertSignable, consumeSignOtp, letterState, parseSignaturePng } from '../utils/offerLetterRules.js';
+import { createSignedUrl, getLatestOfferLetter, signOfferLetter } from '../services/offerLetterService.js';
 import { isOnboardingTestEmployee } from '../utils/onboardingTestIdentity.js';
 
 const router = Router();
@@ -325,6 +338,8 @@ const contactOtpBySession = new Map();
 const aadhaarResumeOtpBySession = new Map();
 /** @type {Map<string, { employeeId: string, mobile: string, expires: number }>} */
 const statusAuthByToken = new Map();
+/** Offer letter e-sign OTPs: sessionKey -> { otp, expires, letterId } */
+const offerSignOtpBySession = new Map();
 
 function sessionKey(employeeId, mobile) {
   return `${employeeId}:${mobile}`;
@@ -523,7 +538,50 @@ function buildPmClientReviewLink(clientId) {
 }
 
 /** Email the client's primary Program Manager when an employee submits / resubmits. */
-async function notifyPrimaryPmOnFormSubmission({ employee, isCorrectionResubmit }) {
+/**
+ * Rows for the "KYC unverified" block of the PM email. Numbers are masked;
+ * full values are visible to the PM in the review screen.
+ */
+function kycMismatchEmailRows(form) {
+  const notRead = 'Could not read';
+  const rows = [];
+  for (const doc of kycUnverifiedDocs(form)) {
+    if (doc === 'pan') {
+      const entered = String(form.kyc_pan_number ?? '').toUpperCase();
+      const ocr = String(form.kyc_pan_ocr_number ?? '').toUpperCase();
+      rows.push({
+        title: 'PAN',
+        lines: [
+          ['Aadhaar name', form.aad_name || '-'],
+          ['Name in Income Tax records', form.kyc_pan_api_name || '-'],
+          ['Name on uploaded PAN card (OCR)', form.kyc_pan_ocr_name || notRead],
+          [
+            'PAN number on card',
+            ocr ? `${maskTail(entered)} entered, ${ocr === entered ? 'matches card' : 'DOES NOT match card'}` : notRead,
+          ],
+        ],
+      });
+    } else {
+      const entered = String(form.kyc_account_number ?? '');
+      const ocr = String(form.kyc_bank_ocr_account_number ?? '');
+      rows.push({
+        title: 'Bank account',
+        lines: [
+          ['Aadhaar name', form.aad_name || '-'],
+          ['Name in bank records', form.kyc_bank_api_name || '-'],
+          ['Name on passbook/cheque (OCR)', form.kyc_bank_ocr_name || notRead],
+          [
+            'Account number on document',
+            ocr ? `${maskTail(entered)} entered, ${ocr === entered ? 'matches document' : 'DOES NOT match document'}` : notRead,
+          ],
+        ],
+      });
+    }
+  }
+  return rows;
+}
+
+async function notifyPrimaryPmOnFormSubmission({ employee, form = null, isCorrectionResubmit }) {
   const clientId = String(employee?.client_id ?? '').trim();
   if (!clientId) {
     console.warn('[pm-submission-email] Missing client_id; skipping', { employeeId: employee?.id });
@@ -561,11 +619,45 @@ async function notifyPrimaryPmOnFormSubmission({ employee, isCorrectionResubmit 
   const pmName = String(pm?.name ?? '').trim() || 'there';
   const reviewLink = buildPmClientReviewLink(clientId);
   const actionLabel = isCorrectionResubmit ? 'resubmitted' : 'submitted';
-  const subject = `Onboarding form ${actionLabel} — ${employeeName}`;
+  const mismatchRows = kycMismatchEmailRows(form);
+  const kycUnverified = mismatchRows.length > 0;
+  const unverifiedLabel = mismatchRows.map((r) => r.title).join(' & ');
+  const subject = kycUnverified
+    ? `[Action needed: ${unverifiedLabel} unverified] Onboarding form ${actionLabel} — ${employeeName}`
+    : `Onboarding form ${actionLabel} — ${employeeName}`;
   const safePm = escapeHtml(pmName);
   const safeEmployee = escapeHtml(employeeName);
   const safeClient = escapeHtml(clientName);
   const safeLink = escapeHtml(reviewLink);
+
+  const mismatchHtml = kycUnverified
+    ? `
+      <div style="border:2px solid #dc2626;background:#fef2f2;border-radius:8px;padding:12px 16px;margin:16px 0;">
+        <p style="margin:0 0 8px;color:#b91c1c;font-weight:bold;">UNVERIFIED: ${escapeHtml(unverifiedLabel)} name does not match Aadhaar</p>
+        <p style="margin:0 0 8px;color:#7f1d1d;">The ${escapeHtml(unverifiedLabel)} exists, but the registered name differs from the Aadhaar name. Please compare the details below with the uploaded document before approving.</p>
+        ${mismatchRows
+          .map(
+            (r) => `
+          <p style="margin:12px 0 4px;font-weight:bold;color:#111827;">${escapeHtml(r.title)}</p>
+          <table style="border-collapse:collapse;font-size:14px;">
+            ${r.lines
+              .map(
+                ([k, v]) =>
+                  `<tr><td style="padding:2px 12px 2px 0;color:#6b7280;">${escapeHtml(k)}</td><td style="padding:2px 0;color:#111827;">${escapeHtml(v)}</td></tr>`
+              )
+              .join('')}
+          </table>`
+          )
+          .join('')}
+      </div>`
+    : '';
+  const mismatchText = kycUnverified
+    ? [
+        '',
+        `UNVERIFIED: ${unverifiedLabel} name does not match Aadhaar. Please verify manually before approving.`,
+        ...mismatchRows.flatMap((r) => ['', `${r.title}:`, ...r.lines.map(([k, v]) => `  ${k}: ${v}`)]),
+      ]
+    : [];
 
   return invokeResendEmail({
     toEmail,
@@ -574,6 +666,7 @@ async function notifyPrimaryPmOnFormSubmission({ employee, isCorrectionResubmit 
     html: `
       <p>Hi ${safePm},</p>
       <p><strong>${safeEmployee}</strong> has ${actionLabel} their onboarding form for <strong>${safeClient}</strong>.</p>
+      ${mismatchHtml}
       <p><a href="${safeLink}">Open project to review</a></p>
       <p>- Team Awign</p>
     `.trim(),
@@ -581,6 +674,7 @@ async function notifyPrimaryPmOnFormSubmission({ employee, isCorrectionResubmit 
       `Hi ${pmName},`,
       '',
       `${employeeName} has ${actionLabel} their onboarding form for ${clientName}.`,
+      ...mismatchText,
       '',
       `Open project to review: ${reviewLink}`,
       '',
@@ -941,6 +1035,98 @@ async function invokeKycDocValidateEdge({
   return body;
 }
 
+/** OCR an image already stored in the KYC bucket. Returns the edge `result` or null. */
+async function ocrStoredKycImage({ url, kind, expectedPanNumber = '' }) {
+  const path = storagePathFromPublicUrl(url, KYC_DOCUMENTS_BUCKET);
+  if (!path) return null;
+  const { data: blob, error } = await supabaseAdmin.storage.from(KYC_DOCUMENTS_BUCKET).download(path);
+  if (error || !blob) throw error || new Error('Could not download stored KYC image');
+  const buffer = Buffer.from(await blob.arrayBuffer());
+  const ext = path.split('.').pop()?.toLowerCase() ?? '';
+  const mimeType =
+    String(blob.type || '').startsWith('image/')
+      ? blob.type
+      : ext === 'png'
+        ? 'image/png'
+        : ext === 'webp'
+          ? 'image/webp'
+          : 'image/jpeg';
+  const edgeResult = await invokeKycDocValidateEdge({
+    kind,
+    mimeType,
+    imageBase64: buffer.toString('base64'),
+    expectedAadhaarNumber: '',
+    expectedPanNumber,
+    expectedUanNumber: '',
+  });
+  return edgeResult?.result ?? null;
+}
+
+/**
+ * For PAN / bank flagged NAME_MISMATCH, read the uploaded document so the PM can
+ * compare registry data against it. Runs once per uploaded image (tracked by
+ * *_ocr_source_url). Never throws: OCR failure must not block the candidate.
+ * Returns the columns it wrote.
+ */
+async function refreshKycMismatchOcr(form) {
+  if (!form?.employee_id) return {};
+  const tasks = [];
+
+  const panUrl = String(form.kyc_pan_card_url ?? '').trim();
+  if (
+    kycDocStatus(form, 'pan') === KYC_STATUS_NAME_MISMATCH &&
+    panUrl &&
+    panUrl !== String(form.kyc_pan_ocr_source_url ?? '').trim()
+  ) {
+    tasks.push(
+      ocrStoredKycImage({
+        url: panUrl,
+        kind: 'pan_card',
+        expectedPanNumber: String(form.kyc_pan_number ?? '').replace(/\s/g, '').toUpperCase(),
+      }).then((r) => ({
+        kyc_pan_ocr_number: r?.extracted?.pan_number ?? null,
+        kyc_pan_ocr_name: r?.extracted?.full_name ?? null,
+        kyc_pan_ocr_source_url: panUrl,
+      }))
+    );
+  }
+
+  const passUrl = String(form.kyc_bank_passbook_url ?? '').trim();
+  if (
+    kycDocStatus(form, 'bank') === KYC_STATUS_NAME_MISMATCH &&
+    passUrl &&
+    isImageStorageUrl(passUrl) &&
+    passUrl !== String(form.kyc_bank_ocr_source_url ?? '').trim()
+  ) {
+    tasks.push(
+      ocrStoredKycImage({ url: passUrl, kind: 'bank_passbook' }).then((r) => ({
+        kyc_bank_ocr_account_number: r?.extracted?.account_number ?? null,
+        kyc_bank_ocr_ifsc: r?.extracted?.ifsc_code ?? null,
+        kyc_bank_ocr_name: r?.extracted?.full_name ?? null,
+        kyc_bank_ocr_source_url: passUrl,
+      }))
+    );
+  }
+
+  if (tasks.length === 0) return {};
+  const settled = await Promise.allSettled(tasks);
+  const patch = {};
+  for (const s of settled) {
+    if (s.status === 'fulfilled') Object.assign(patch, s.value);
+    else console.warn('[kyc-mismatch-ocr] OCR failed', { employeeId: form.employee_id, error: s.reason?.message || s.reason });
+  }
+  if (Object.keys(patch).length === 0) return {};
+  const { error } = await supabaseAdmin
+    .from('job_app_form')
+    .update(patch)
+    .eq('employee_id', form.employee_id);
+  if (error) {
+    console.warn('[kyc-mismatch-ocr] Could not save OCR result', { employeeId: form.employee_id, error: error.message });
+    return {};
+  }
+  return patch;
+}
+
 function firstNonEmptyString(...candidates) {
   for (const raw of candidates) {
     if (raw == null) continue;
@@ -1232,7 +1418,7 @@ async function formWithClientFlags(form) {
   if (!form || typeof form !== 'object') return form;
   const flags = await fetchClientOnboardingFlags(form.client_id);
   return {
-    ...form,
+    ...stripInternalKycReviewFields(form),
     require_license_upload: flags.require_license_upload,
     require_qualification_certificate_upload: flags.require_qualification_certificate_upload,
     client_type: flags.client_type,
@@ -2019,15 +2205,9 @@ router.post('/bank/verify', async (req, res, next) => {
     if (!aadhaarName) {
       return res.status(400).json({ error: 'Aadhaar name not found. Complete Aadhaar verification first.' });
     }
-    if (!namesLikelyMatch(aadhaarName, providerFullName)) {
-      return res.status(400).json({
-        error: 'Account holder name does not match Aadhaar name.',
-        details: {
-          aadhaar_name: aadhaarName,
-          bank_name: providerFullName,
-        },
-      });
-    }
+    // Account exists but the holder name differs from Aadhaar: let the candidate
+    // continue and flag it for Program Manager manual verification.
+    const nameMismatch = !namesLikelyMatch(aadhaarName, providerFullName);
 
     const now = new Date().toISOString();
     const { error: upsertErr } = await supabaseAdmin.from('job_app_form').upsert(
@@ -2038,18 +2218,36 @@ router.post('/bank/verify', async (req, res, next) => {
         mobile: row.mobile,
         email: row.email ?? null,
         designation: row.designation ?? null,
-        kyc_account_holder_name: providerFullName,
+        // On mismatch keep the name the candidate typed; the bank's registered
+        // name is stored separately for PM review and never returned to them.
+        kyc_account_holder_name: nameMismatch ? accountHolderName : providerFullName,
         kyc_account_number: accountNumber,
         kyc_ifsc_code: ifsc,
         // Partner KYC does not return bank/branch metadata.
         kyc_bank_ifsc_details: null,
-        kyc_bank_verified: true,
+        kyc_bank_verified: !nameMismatch,
         kyc_bank_branch_confirmed: true,
+        ...clearedBankMismatchFields(),
+        kyc_bank_verification_status: nameMismatch ? KYC_STATUS_NAME_MISMATCH : KYC_STATUS_VERIFIED,
+        kyc_bank_api_name: providerFullName,
         updated_at: now,
       },
       { onConflict: 'employee_id' }
     );
     if (upsertErr) throw upsertErr;
+
+    if (nameMismatch) {
+      // Candidate sees a normal "Verified"; the mismatch is shown to the PM only.
+      // name_mismatch only tells the form to ask for a passbook photo (for PM OCR).
+      return res.json({
+        verified: true,
+        name_mismatch: true,
+        account_holder_name: accountHolderName,
+        account_number: accountNumber,
+        ifsc,
+        ifsc_details: null,
+      });
+    }
 
     return res.json({
       verified: true,
@@ -2103,6 +2301,9 @@ router.post('/pan/verify', async (req, res, next) => {
     const providerFullName = String(providerData?.full_name ?? '').trim();
     const manualReview = Boolean(edgeResult?.manual_review);
 
+    // PAN exists but the registered name differs from Aadhaar: let the candidate
+    // continue and flag it for Program Manager manual verification.
+    let nameMismatch = false;
     if (!manualReview) {
       if (!providerFullName) {
         return res.status(400).json({ error: 'PAN verification did not return full name.' });
@@ -2112,28 +2313,11 @@ router.post('/pan/verify', async (req, res, next) => {
       if (!aadhaarName) {
         return res.status(400).json({ error: 'Aadhaar name not found. Complete Aadhaar verification first.' });
       }
-      const holderMatchesEmployee = namesLikelyMatch(aadhaarName, providerFullName);
-      if (!holderMatchesEmployee) {
-        return res.status(400).json({
-          error: 'PAN name does not match Aadhaar name.',
-          details: {
-            aadhaar_name: aadhaarName,
-            pan_name: providerFullName,
-          },
-        });
-      }
+      nameMismatch = !namesLikelyMatch(aadhaarName, providerFullName);
     } else if (providerFullName) {
-      // Soft pass with a name: still enforce match when Aadhaar is available.
+      // Soft pass with a name: still compare when Aadhaar is available.
       const aadhaarName = await resolveAadhaarNameForEmployee(row.id);
-      if (aadhaarName && !namesLikelyMatch(aadhaarName, providerFullName)) {
-        return res.status(400).json({
-          error: 'PAN name does not match Aadhaar name.',
-          details: {
-            aadhaar_name: aadhaarName,
-            pan_name: providerFullName,
-          },
-        });
-      }
+      nameMismatch = Boolean(aadhaarName) && !namesLikelyMatch(aadhaarName, providerFullName);
     }
 
     const finalPan = providerPan || panNumber;
@@ -2147,12 +2331,30 @@ router.post('/pan/verify', async (req, res, next) => {
         email: row.email ?? null,
         designation: row.designation ?? null,
         kyc_pan_number: finalPan,
-        kyc_pan_verified: true,
+        kyc_pan_verified: !nameMismatch,
+        ...clearedPanMismatchFields(),
+        kyc_pan_verification_status: nameMismatch
+          ? KYC_STATUS_NAME_MISMATCH
+          : manualReview
+            ? null
+            : KYC_STATUS_VERIFIED,
+        kyc_pan_api_name: providerFullName || null,
         updated_at: now,
       },
       { onConflict: 'employee_id' }
     );
     if (upsertErr) throw upsertErr;
+
+    if (nameMismatch) {
+      // Candidate sees a normal "Verified"; the mismatch is shown to the PM only.
+      // Registry name is deliberately not returned to the candidate.
+      return res.json({
+        verified: true,
+        pan_number: finalPan,
+        full_name: null,
+        category: providerData?.category ?? null,
+      });
+    }
 
     const warning = manualReview
       ? String(edgeResult?.warning ?? '').trim() ||
@@ -3173,27 +3375,153 @@ router.post('/delete-document', async (req, res, next) => {
   }
 });
 
+function statusSessionError(statusCode, message) {
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+}
+
+/** Validates the employee status-page session (mobile OTP login). Returns the employee row. */
+async function requireStatusSession({ mobile: rawMobile, employeeIdFilter, sessionToken: rawToken }) {
+  const mobile = normalizeMobile(rawMobile);
+  const sessionToken = String(rawToken ?? '').trim();
+  if (!TEN_DIGIT_REGEX.test(mobile)) {
+    throw statusSessionError(400, 'mobile must be a valid 10-digit number');
+  }
+  if (!sessionToken) {
+    throw statusSessionError(401, 'session_token is required.');
+  }
+  const emp = await resolveOnboardingEmployee(mobile, String(employeeIdFilter ?? '').trim() || null);
+  if (!emp) {
+    throw statusSessionError(400, 'No matching onboarding record for this mobile number.');
+  }
+  const authSession = statusAuthByToken.get(sessionToken);
+  if (!authSession || Date.now() > authSession.expires) {
+    throw statusSessionError(401, 'Status session expired. Please login again.');
+  }
+  if (authSession.employeeId !== emp.id || authSession.mobile !== mobile) {
+    throw statusSessionError(403, 'Invalid status session for this employee.');
+  }
+  return { emp, mobile };
+}
+
+function sendStatusError(res, next, err) {
+  if (err?.statusCode) return res.status(err.statusCode).json({ error: err.message });
+  return next(err);
+}
+
+function clientIp(req) {
+  const forwarded = String(req.headers['x-forwarded-for'] ?? '').split(',')[0].trim();
+  return forwarded || req.ip || req.socket?.remoteAddress || null;
+}
+
+// ---------- Offer letter: view + e-sign (employee) ----------
+
+router.get('/offer-letter', async (req, res, next) => {
+  try {
+    const { emp } = await requireStatusSession({
+      mobile: req.query?.mobile,
+      employeeIdFilter: req.query?.employee_id,
+      sessionToken: req.query?.session_token
+    });
+    const letter = await getLatestOfferLetter(emp.id);
+    if (!letter) return res.json({ letter: null });
+    const url = await createSignedUrl(
+      letter.status === 'SIGNED' && letter.signed_pdf_path ? letter.signed_pdf_path : letter.pdf_path
+    );
+    return res.json({
+      letter: {
+        id: letter.id,
+        status: letter.status,
+        state: letterState(letter, new Date()),
+        sent_at: letter.sent_at,
+        expires_at: letter.expires_at,
+        signed_at: letter.signed_at ?? null,
+        signer_name: letter.values?.employee_name ?? '',
+        url
+      }
+    });
+  } catch (err) {
+    return sendStatusError(res, next, err);
+  }
+});
+
+router.post('/offer-letter/sign/send-otp', async (req, res, next) => {
+  try {
+    const { emp, mobile } = await requireStatusSession({
+      mobile: req.body?.mobile,
+      employeeIdFilter: req.body?.employee_id,
+      sessionToken: req.body?.session_token
+    });
+    const letter = await getLatestOfferLetter(emp.id);
+    const blocked = assertSignable(letter, new Date());
+    if (blocked) return res.status(400).json({ error: blocked });
+    const { delivery, otp } = await sendMobileOtpDelivery({ mobile, name: emp.name ?? '' });
+    offerSignOtpBySession.set(sessionKey(emp.id, mobile), { otp, expires: Date.now() + OTP_TTL_MS, letterId: letter.id });
+    return res.json({ ok: true, delivery, ...(delivery === 'demo' ? { message: 'Demo OTP: use 123123' } : {}) });
+  } catch (err) {
+    if (err?.statusCode) {
+      return res.status(err.statusCode).json({
+        error: err.message || 'Could not send OTP via SMS. Please try again.',
+        details: err.details ?? null
+      });
+    }
+    return next(err);
+  }
+});
+
+router.post('/offer-letter/sign', async (req, res, next) => {
+  try {
+    const { emp, mobile } = await requireStatusSession({
+      mobile: req.body?.mobile,
+      employeeIdFilter: req.body?.employee_id,
+      sessionToken: req.body?.session_token
+    });
+    if (req.body?.consent !== true) {
+      return res.status(400).json({ error: 'Please accept the terms to sign' });
+    }
+    const signatureMethod = String(req.body?.signature_method ?? '').trim().toUpperCase();
+    if (signatureMethod !== 'DRAWN' && signatureMethod !== 'TYPED') {
+      return res.status(400).json({ error: 'signature_method must be DRAWN or TYPED' });
+    }
+    const signature = parseSignaturePng(req.body?.signature_png);
+    if (!signature.ok) return res.status(400).json({ error: signature.error });
+    const otpIn = String(req.body?.otp ?? '').replace(/\D/g, '');
+    if (!/^\d{6}$/.test(otpIn)) return res.status(400).json({ error: 'OTP must be 6 digits' });
+
+    // Consumed synchronously (no await before the delete): a duplicate request cannot reuse this OTP.
+    const consumed = consumeSignOtp(offerSignOtpBySession, sessionKey(emp.id, mobile), otpIn);
+    if (!consumed.ok) return res.status(400).json({ error: consumed.error });
+    const current = await getLatestOfferLetter(emp.id);
+    if (!current || current.id !== consumed.letterId) {
+      return res.status(400).json({ error: 'This offer letter has been replaced. Please reload and try again.' });
+    }
+
+    const summary = await signOfferLetter({
+      employeeId: emp.id,
+      signatureMethod,
+      signaturePng: signature.buffer,
+      ip: clientIp(req),
+      userAgent: String(req.headers['user-agent'] ?? '').slice(0, 500),
+      mobile
+    });
+    return res.json(summary);
+  } catch (err) {
+    return sendStatusError(res, next, err);
+  }
+});
+
 router.get('/status', async (req, res, next) => {
   try {
-    const mobile = normalizeMobile(req.query?.mobile);
-    const employeeIdFilter = String(req.query?.employee_id ?? '').trim();
-    const sessionToken = String(req.query?.session_token ?? '').trim();
-    if (!TEN_DIGIT_REGEX.test(mobile)) {
-      return res.status(400).json({ error: 'mobile must be a valid 10-digit number' });
-    }
-    if (!sessionToken) {
-      return res.status(401).json({ error: 'session_token is required.' });
-    }
-    const emp = await resolveOnboardingEmployee(mobile, employeeIdFilter || null);
-    if (!emp) {
-      return res.status(400).json({ error: 'No matching onboarding record for this mobile number.' });
-    }
-    const authSession = statusAuthByToken.get(sessionToken);
-    if (!authSession || Date.now() > authSession.expires) {
-      return res.status(401).json({ error: 'Status session expired. Please login again.' });
-    }
-    if (authSession.employeeId !== emp.id || authSession.mobile !== mobile) {
-      return res.status(403).json({ error: 'Invalid status session for this employee.' });
+    let emp;
+    try {
+      ({ emp } = await requireStatusSession({
+        mobile: req.query?.mobile,
+        employeeIdFilter: req.query?.employee_id,
+        sessionToken: req.query?.session_token
+      }));
+    } catch (sessionErr) {
+      return sendStatusError(res, next, sessionErr);
     }
     const { data: form, error: formErr } = await supabaseAdmin
       .from('job_app_form')
@@ -3422,9 +3750,13 @@ router.patch('/job-app-form', async (req, res, next) => {
         .eq('id', emp.id);
       if (empStatusErr) throw empStatusErr;
 
+      // Retry OCR if it failed at the KYC step, so the PM email has the comparison.
+      const submittedForm = { ...data, ...(await refreshKycMismatchOcr(data)) };
+
       try {
         await notifyPrimaryPmOnFormSubmission({
           employee: emp,
+          form: submittedForm,
           isCorrectionResubmit: Boolean(correctionMode)
         });
       } catch (notifyErr) {
@@ -3489,12 +3821,30 @@ router.patch('/job-app-form', async (req, res, next) => {
         editableFields.has('kyc_ifsc_code');
       const storedAcct = String(formCurrent.kyc_account_number ?? '').replace(/\D/g, '');
       const storedIfsc = String(formCurrent.kyc_ifsc_code ?? '').replace(/\s/g, '').toUpperCase();
-      const bankAlreadyVerified =
-        formCurrent.kyc_bank_verified === true &&
-        storedAcct === acct &&
-        storedIfsc === ifsc;
-      if (bankFieldsInScope && !bankAlreadyVerified) {
+      const bankDetailsUnchanged = storedAcct === acct && storedIfsc === ifsc;
+      const bankAlreadyVerified = formCurrent.kyc_bank_verified === true && bankDetailsUnchanged;
+      const bankNameMismatch =
+        bankDetailsUnchanged && kycDocStatus(formCurrent, 'bank') === KYC_STATUS_NAME_MISMATCH;
+      if (bankFieldsInScope && !bankAlreadyVerified && !bankNameMismatch) {
         return res.status(400).json({ error: 'Please verify bank account details before continuing.' });
+      }
+      if (bankNameMismatch && !isImageStorageUrl(passUrl)) {
+        return res.status(400).json({
+          error: 'Please upload a clear photo (JPG, PNG or WEBP) of your passbook front page or a cancelled cheque.',
+        });
+      }
+
+      // PAN must have gone through /pan/verify (matched, or flagged for PM review).
+      const panFieldsInScope = !correctionMode || editableFields.has('kyc_pan_number');
+      const storedPan = String(formCurrent.kyc_pan_number ?? '').replace(/\s/g, '').toUpperCase();
+      const panStatus = kycDocStatus(formCurrent, 'pan');
+      const panAccepted =
+        storedPan === pan &&
+        (formCurrent.kyc_pan_verified === true ||
+          panStatus === KYC_STATUS_NAME_MISMATCH ||
+          panStatus === 'PM_VERIFIED');
+      if (panFieldsInScope && !panAccepted) {
+        return res.status(400).json({ error: 'Please verify PAN number before continuing.' });
       }
 
       const kycUpdate = {
@@ -3506,7 +3856,6 @@ router.patch('/job-app-form', async (req, res, next) => {
         kyc_account_number: acct,
         kyc_ifsc_code: ifsc,
         kyc_bank_passbook_url: passUrl,
-        kyc_pan_verified: true,
         kyc_bank_verified: bankAlreadyVerified,
         kyc_bank_branch_confirmed: bankBranchConfirmed,
       };
@@ -3531,7 +3880,8 @@ router.patch('/job-app-form', async (req, res, next) => {
         return res.status(404).json({ error: 'Application form not found or mobile mismatch.' });
       }
 
-      return res.json({ form: await formWithClientFlags(data) });
+      const ocrPatch = await refreshKycMismatchOcr(data);
+      return res.json({ form: await formWithClientFlags({ ...data, ...ocrPatch }) });
     }
 
     if (patchStep === 'qualification') {

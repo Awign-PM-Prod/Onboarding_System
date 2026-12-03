@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { api } from '../lib/api';
 import EmployeeFormResponseModal from '../components/EmployeeFormResponseModal';
+import OfferLetterCell from '../components/offerLetter/OfferLetterCell';
 import SearchEmployeeFilterBanner from '../components/SearchEmployeeFilterBanner';
 import { useSearchEmployeeFilter } from '../hooks/useSearchEmployeeFilter';
 import {
@@ -39,6 +40,13 @@ function joiningStatusLabel(row) {
 export default function PayrollClientFinalApprovedEmployeesPage() {
   const { id } = useParams();
   const [employees, setEmployees] = useState([]);
+  const refreshEmployees = async () => {
+    try {
+      setEmployees((await api.listEmployees(id)) || []);
+    } catch {
+      // Keep the current rows; the next manual refresh will retry.
+    }
+  };
   const [clients, setClients] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -210,6 +218,7 @@ export default function PayrollClientFinalApprovedEmployeesPage() {
                 <th className="px-4 py-2 text-left font-medium">Designation</th>
                 <th className="px-4 py-2 text-left font-medium">PL Status</th>
                 <th className="px-4 py-2 text-left font-medium">Joining Status</th>
+                <th className="px-4 py-2 text-left font-medium">Offer Letter</th>
                 <th className="w-14 px-3 py-2 text-center font-medium">View</th>
               </tr>
             </thead>
@@ -235,6 +244,9 @@ export default function PayrollClientFinalApprovedEmployeesPage() {
                     </span>
                   </td>
                   <td className="px-4 py-3 text-slate-700">{joiningStatusLabel(row)}</td>
+                  <td className="px-4 py-3">
+                    <OfferLetterCell row={row} clientId={id} onChanged={refreshEmployees} />
+                  </td>
                   <td className="px-2 py-3 text-center">
                     <button
                       type="button"

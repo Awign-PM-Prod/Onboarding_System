@@ -26,6 +26,7 @@ import SuperAdminDashboardHome from './pages/SuperAdminDashboardHome';
 import SuperAdminClientsPage from './pages/SuperAdminClientsPage';
 import SuperAdminActivityPage from './pages/SuperAdminActivityPage';
 import SuperAdminSalaryConfigPage from './pages/SuperAdminSalaryConfigPage';
+import SuperAdminOfferLetterTemplatePage from './pages/SuperAdminOfferLetterTemplatePage';
 import SuperAdminHolidayCalendarPage from './pages/SuperAdminHolidayCalendarPage';
 import SuperAdminLeaveConfigPage from './pages/SuperAdminLeaveConfigPage';
 import SuperAdminRegionZonesPage from './pages/SuperAdminRegionZonesPage';
@@ -161,6 +162,7 @@ export default function App() {
         <Route path="activity" element={<SuperAdminActivityPage />} />
         <Route path="mail-tracker" element={<SuperAdminMailTrackerPage />} />
         <Route path="salary-config" element={<SuperAdminSalaryConfigPage />} />
+        <Route path="offer-letter-template" element={<SuperAdminOfferLetterTemplatePage />} />
         <Route path="holiday-calendar" element={<SuperAdminHolidayCalendarPage />} />
         <Route path="leave-config" element={<SuperAdminLeaveConfigPage />} />
         <Route path="region-zones" element={<SuperAdminRegionZonesPage />} />

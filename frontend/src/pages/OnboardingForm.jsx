@@ -1138,6 +1138,15 @@ function isAllowedOcrImageFile(file) {
   return m === 'image/jpeg' || m === 'image/jpg' || m === 'image/png' || m === 'image/webp';
 }
 
+/** Stored uploads keep an image extension (server re-encodes images to webp/jpg). */
+function isImageFileName(nameOrUrl) {
+  const safe = String(nameOrUrl ?? '').toLowerCase().split('#')[0].split('?')[0];
+  return /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/.test(safe);
+}
+
+const PASSBOOK_PHOTO_REQUIRED_MSG =
+  'Please upload a clear photo (JPG, PNG or WEBP) of your passbook front page or a cancelled cheque.';
+
 function kycKindLabel(kind) {
   if (kind === 'aadhaar_front') return 'Aadhaar front';
   if (kind === 'aadhaar_back') return 'Aadhaar back';
@@ -1282,6 +1291,10 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
   const [panCardHint, setPanCardHint] = useState(null);
 
   const [panVerified, setPanVerified] = useState(false);
+  // Bank exists but registered name differs from Aadhaar. Shown to the candidate
+  // as plain "Verified"; only used to require a passbook photo (for PM OCR).
+  // The mismatch itself is surfaced on the PM side only.
+  const [bankNameMismatch, setBankNameMismatch] = useState(false);
   const [panVerifying, setPanVerifying] = useState(false);
   const [panVerifyMsg, setPanVerifyMsg] = useState('');
   const [bankVerified, setBankVerified] = useState(false);
@@ -1333,8 +1346,15 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
     const branchConfirmedLoaded = !visible?.has('kyc_bank_branch_confirmed') && jobForm?.kyc_bank_branch_confirmed === true;
     const placeholderBank =
       PLACEHOLDER_ACCOUNT_REGEX.test(acctLoaded) || PLACEHOLDER_IFSC_REGEX.test(ifscLoaded);
-    setBankVerified(Boolean(bankFlagLoaded && !placeholderBank));
-    setBankBranchConfirmed(Boolean((branchConfirmedLoaded || bankFlagLoaded) && !placeholderBank));
+    const bankMismatchLoaded =
+      !visible?.has('kyc_account_number') &&
+      !visible?.has('kyc_ifsc_code') &&
+      String(jobForm?.kyc_bank_verification_status ?? '').toUpperCase() === 'NAME_MISMATCH';
+    setBankNameMismatch(Boolean(bankMismatchLoaded && !placeholderBank));
+    setBankVerified(Boolean((bankFlagLoaded || bankMismatchLoaded) && !placeholderBank));
+    setBankBranchConfirmed(
+      Boolean((branchConfirmedLoaded || bankFlagLoaded || bankMismatchLoaded) && !placeholderBank)
+    );
     setBankVerifyMsg('');
     const branchLoaded = !visible?.has('kyc_bank_ifsc_details')
       ? String(jobForm?.kyc_bank_ifsc_details ?? '').trim()
@@ -1493,6 +1513,10 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
       setPassErr('Use an image, PDF, or Word document (.doc / .docx).');
       return;
     }
+    if (bankNameMismatch && !isAllowedOcrImageFile(file)) {
+      setPassErr(PASSBOOK_PHOTO_REQUIRED_MSG);
+      return;
+    }
     if (file.size > KYC_IMAGE_MAX_BYTES) {
       setPassErr('File must be 5 MB or smaller.');
       return;
@@ -1598,6 +1622,18 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
         ifsc: ifscNorm,
       })
       .then((result) => {
+        if (result?.name_mismatch) {
+          setAccountHolder(result.account_holder_name ?? h);
+          setAccountNumber(result.account_number ?? acct);
+          setIfsc(result.ifsc ?? ifscNorm);
+          setBankBranchSummary(null);
+          setBankBranchConfirmed(true);
+          setBankVerified(true);
+          setBankNameMismatch(true);
+          setBankVerifyMsg('');
+          return;
+        }
+        setBankNameMismatch(false);
         if (!result?.verified || result.manual_review) {
           setBankVerified(false);
           setBankBranchSummary(null);
@@ -1623,6 +1659,7 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
       })
       .catch((err) => {
         setBankVerified(false);
+        setBankNameMismatch(false);
         setBankBranchSummary(null);
         setBankBranchConfirmed(false);
         setBankVerifyMsg(err.message || 'Bank verification failed. Please check details and try again.');
@@ -1655,7 +1692,12 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
     (!shouldShow('kyc_aadhar_front_url') || !kycHintIsBlocking(frontHint)) &&
     (!shouldShow('kyc_aadhar_back_url') || !kycHintIsBlocking(backHint)) &&
     (!shouldShow('kyc_pan_card_url') || !kycHintIsBlocking(panCardHint));
+  const passbookPhotoNeeded =
+    bankNameMismatch &&
+    Boolean(String(passbookUrl).trim()) &&
+    !isImageFileName(passbookUrl);
   const kycFieldErrorsOk =
+    !passbookPhotoNeeded &&
     (!shouldShow('kyc_aadhar_front_url') || !frontErr) &&
     (!shouldShow('kyc_aadhar_back_url') || !backErr) &&
     (!shouldShow('kyc_pan_card_url') || !panCardErr) &&
@@ -1692,6 +1734,8 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
       pending.push('Cheque / passbook / statement upload');
     } else if (shouldShow('kyc_bank_passbook_url') && passErr) {
       pending.push('Valid cheque / passbook / statement upload');
+    } else if (passbookPhotoNeeded) {
+      pending.push('Photo (JPG/PNG/WEBP) of passbook or cancelled cheque');
     }
     return pending;
   };
@@ -1834,7 +1878,7 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
                 const v = e.target.value.replace(/\s/g, '').toUpperCase().slice(0, 10);
                 setPanNumber(v);
                 setPanVerified(false);
-                setPanVerifyMsg('');
+                        setPanVerifyMsg('');
               }}
               className={`${fieldClass(false)} min-w-0 flex-1`}
               placeholder="ABCDE1234F"
@@ -1905,6 +1949,7 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
             onChange={(e) => {
               setAccountHolder(e.target.value);
               setBankVerified(false);
+              setBankNameMismatch(false);
               setBankVerifyMsg('');
               setBankBranchSummary(null);
               setBankBranchConfirmed(false);
@@ -1926,6 +1971,7 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
             onChange={(e) => {
               setAccountNumber(e.target.value.replace(/\D/g, '').slice(0, 18));
               setBankVerified(false);
+              setBankNameMismatch(false);
               setBankVerifyMsg('');
               setBankBranchSummary(null);
               setBankBranchConfirmed(false);
@@ -1946,6 +1992,7 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
             onChange={(e) => {
               setIfsc(e.target.value.replace(/\s/g, '').toUpperCase().slice(0, 11));
               setBankVerified(false);
+              setBankNameMismatch(false);
               setBankVerifyMsg('');
               setBankBranchSummary(null);
               setBankBranchConfirmed(false);
@@ -2010,10 +2057,18 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
             label="Cheque / Passbook / Statement"
             required={isRequired('kyc_bank_passbook_url', true)}
             inputId="kyc-passbook"
-            accept="image/*,.pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            accept={
+              bankNameMismatch
+                ? '.jpg,.jpeg,.png,.webp,image/jpeg,image/jpg,image/png,image/webp'
+                : 'image/*,.pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+            }
             uploading={passUp}
-            error={passErr}
-            hint="Max file size: 5MB. Supported: image, pdf, .docx"
+            error={passErr || (passbookPhotoNeeded ? PASSBOOK_PHOTO_REQUIRED_MSG : '')}
+            hint={
+              bankNameMismatch
+                ? 'Upload a clear photo: JPG, PNG or WEBP · max 5MB'
+                : 'Max file size: 5MB. Supported: image, pdf, .docx'
+            }
             url={passbookUrl}
             uploadedFileName={passbookFileName}
             onRemove={() => handleRemoveKycDocument({

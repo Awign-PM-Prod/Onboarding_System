@@ -19,7 +19,9 @@ const PERIOD_OPTIONS = [
 const TYPE_OPTIONS = [
   { value: '', label: 'All types' },
   { value: 'onboarding', label: 'Onboarding' },
-  { value: 'staff_invite', label: 'Staff invite' }
+  { value: 'staff_invite', label: 'Staff invite' },
+  { value: 'offer_letter', label: 'Offer letter' },
+  { value: 'offer_letter_signed', label: 'Offer letter signed' }
 ];
 
 const KIND_OPTIONS = [
@@ -37,7 +39,9 @@ const STATUS_OPTIONS = [
 
 const TYPE_LABELS = {
   onboarding: 'Onboarding',
-  staff_invite: 'Staff invite'
+  staff_invite: 'Staff invite',
+  offer_letter: 'Offer letter',
+  offer_letter_signed: 'Offer letter signed'
 };
 
 const KIND_LABELS = {

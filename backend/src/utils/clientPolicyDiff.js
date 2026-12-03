@@ -168,6 +168,12 @@ export function diffClientCoreFields(before, after) {
     push('Insurance amount', fmtMoney(before?.insurance_amount), fmtMoney(after?.insurance_amount));
   }
 
+  const bGrat = Boolean(before?.gratuity_applicable);
+  const aGrat = Boolean(after?.gratuity_applicable);
+  if (bGrat !== aGrat) {
+    changes.push(`Gratuity: ${formatBool(bGrat)} → ${formatBool(aGrat)}`);
+  }
+
   const bLic = before?.require_license_upload !== false;
   const aLic = after?.require_license_upload !== false;
   if (bLic !== aLic) {

@@ -1,6 +1,6 @@
 import { supabaseAdmin } from '../supabase.js';
 
-const MAIL_TYPES = new Set(['onboarding', 'staff_invite']);
+const MAIL_TYPES = new Set(['onboarding', 'staff_invite', 'offer_letter', 'offer_letter_signed']);
 const SEND_KINDS = new Set(['send', 'resend']);
 const STATUSES = new Set(['sent', 'failed', 'skipped']);
 

@@ -2457,6 +2457,9 @@ export default function PmClientDetail() {
           showPlApprovedForPayrollApproved
           showRequestCorrectionForReview={activeTab === 'testing' && testingSubtab === 'employees'}
           showJoiningStatus={activeTab === 'pl_reviewed' || (activeTab === 'testing' && testingSubtab === 'employees')}
+          showOfferLetter={activeTab === 'pl_reviewed' && plReviewedSubtab === 'approved'}
+          offerLetterClientId={id}
+          onOfferLetterChanged={() => softRefresh({ force: true })}
           joiningStatusCellRenderer={renderJoiningStatusCell}
           showFormLink={activeTab === 'in_progress' && inProgressSubtab === 'form_sent'}
           formLinkForRow={

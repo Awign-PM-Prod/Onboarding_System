@@ -14,19 +14,32 @@
     "smoke:policy-versioning": "node scripts/smoke-policy-versioning.mjs",
     "smoke:inline-save": "node scripts/smoke-attendance-inline-save.mjs",
     "smoke:policy-scope": "node scripts/smoke-attendance-policy-scope.mjs",
-    "smoke:paid-days": "node scripts/smoke-attendance-paid-days-delta.mjs"
+    "smoke:paid-days": "node scripts/smoke-attendance-paid-days-delta.mjs",
+    "smoke:client-gratuity": "node scripts/smoke-client-gratuity.mjs",
+    "smoke:salary": "node scripts/smoke-salary-calculator.mjs",
+    "smoke:offer-rules": "node scripts/smoke-offer-letter-rules.mjs",
+    "smoke:offer-template": "node scripts/smoke-offer-letter-template.mjs",
+    "smoke:offer-pdf": "node scripts/smoke-offer-letter-pdf.mjs",
+    "smoke:offer-emails": "node scripts/smoke-offer-letter-emails.mjs",
+    "smoke:offer-service": "node scripts/smoke-offer-letter-service.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.104.0",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
+    "easy-template-x": "^8.1.1",
     "express": "^5.2.1",
+    "mammoth": "^1.13.0",
     "multer": "^2.1.1",
+    "node-html-parser": "^9.0.10",
     "papaparse": "^5.5.3",
+    "pdf-lib": "^1.17.1",
+    "pdfmake": "^0.2.23",
     "read-excel-file": "^5.8.8",
     "sharp": "^0.34.5"
   },
   "devDependencies": {
+    "docx": "^9.16.2",
     "nodemon": "^3.1.14"
   }
 }

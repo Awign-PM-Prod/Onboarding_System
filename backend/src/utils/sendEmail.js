@@ -18,6 +18,15 @@ function edgeEndpoint(edgeFunction) {
   };
 }
 
+/** Keep only well-formed { filename, content(base64) } attachments; omit the key when none. */
+function normalizeAttachments(raw) {
+  if (!Array.isArray(raw)) return {};
+  const list = raw
+    .map((a) => ({ filename: String(a?.filename ?? '').trim(), content: String(a?.content ?? '').trim() }))
+    .filter((a) => a.filename && a.content);
+  return list.length ? { attachments: list } : {};
+}
+
 /**
  * Invoke a Supabase edge function that accepts { subject, recipients: [{ name, email, html, text }] }.
  * Defaults to the generic Resend mailer (send-attendance-email).
@@ -30,6 +39,7 @@ export async function invokeResendEmail({
   text,
   cc,
   bcc,
+  attachments,
   edgeFunction = DEFAULT_ATTENDANCE_EMAIL_EDGE,
   logLabel = 'resend-email'
 } = {}) {
@@ -37,7 +47,7 @@ export async function invokeResendEmail({
 
   const batch = await invokeResendEmailBatch({
     subject,
-    recipients: [{ name: toName || '', email: toEmail, html, text, cc, bcc }],
+    recipients: [{ name: toName || '', email: toEmail, html, text, cc, bcc, attachments }],
     edgeFunction,
     logLabel
   });
@@ -89,7 +99,8 @@ export async function invokeResendEmailBatch({
         : [],
       bcc: Array.isArray(raw?.bcc)
         ? raw.bcc.map((item) => String(item ?? '').trim()).filter(Boolean)
-        : []
+        : [],
+      ...normalizeAttachments(raw?.attachments)
     }))
     .filter((r) => r.email);
 

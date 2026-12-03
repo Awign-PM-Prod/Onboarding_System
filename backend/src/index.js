@@ -35,7 +35,8 @@ function parseCorsOrigin(value) {
 }
 
 app.use(cors({ origin: parseCorsOrigin(process.env.CORS_ORIGIN) }));
-app.use(express.json());
+// 1 MB: offer letter e-sign posts a signature PNG (≤ 300 KB) as a base64 data URL.
+app.use(express.json({ limit: '1mb' }));
 
 app.get('/', (_req, res) =>
   res.json({

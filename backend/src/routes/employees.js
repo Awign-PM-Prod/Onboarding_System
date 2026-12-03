@@ -12,6 +12,13 @@ import { listAccessibleClientIds } from '../utils/roleAccess.js';
 import { isProgramManagerForClient } from '../utils/clientProgramManagers.js';
 import { invokeResendEmail } from '../utils/sendEmail.js';
 import { logMailSendEvents } from '../utils/mailSendEvents.js';
+import { fetchMinMonthlyWage } from '../utils/wageMinimums.js';
+import {
+  getOfferLetterWithUrl,
+  previewOfferLetter,
+  sendOfferLetter,
+  summarizeOfferLetters
+} from '../services/offerLetterService.js';
 import {
   clientTypeOrDefault,
   isNonComplianceClient,
@@ -37,6 +44,12 @@ import {
   ensureJoiningStatusUnlockValid,
 } from '../utils/unlockTtl.js';
 import { isOnboardingTestIdentity } from '../utils/onboardingTestIdentity.js';
+import {
+  KYC_STATUS_PM_VERIFIED,
+  clearedKycMismatchFields,
+  kycUnverifiedDocs,
+  kycVerificationType,
+} from '../utils/kycNameMismatch.js';
 
 const router = Router();
 
@@ -664,18 +677,8 @@ async function assertCtcMeetsWageMinimum(roleDetails, skillLevel, { cushionType 
   const zone = roleDetails.zone || 'zone1';
   const skill_level = skillLevel || 'UNSKILLED';
 
-  const { data, error } = await supabaseAdmin
-    .from('state_wage_minimums')
-    .select('min_monthly_ctc')
-    .eq('state', state)
-    .eq('zone', zone)
-    .eq('skill_level', skill_level)
-    .maybeSingle();
-  if (error) throw error;
-  if (!data || data.min_monthly_ctc == null) return null;
-
-  const baseMin = Number(data.min_monthly_ctc);
-  if (!Number.isFinite(baseMin)) return null;
+  const baseMin = await fetchMinMonthlyWage({ state, zone, skillLevel: skill_level });
+  if (baseMin == null) return null;
   const floor = applyCushion(baseMin, cushionType, cushionValue);
   if (floor == null || !Number.isFinite(floor)) return null;
 
@@ -980,6 +983,7 @@ function buildReinitiateFormResetPayload(nowIso) {
     payroll_review_reason: null,
     payroll_reviewed_by: null,
     payroll_reviewed_at: null,
+    ...clearedKycMismatchFields(),
     updated_at: nowIso,
   };
 }
@@ -1462,7 +1466,7 @@ router.get('/', async (req, res, next) => {
     if (employeeIds.length > 0) {
       const { data: forms, error: formErr } = await supabaseAdmin
         .from('job_app_form')
-        .select('employee_id, submission_status, review_status, review_reason, reviewed_at, payroll_review_status, payroll_review_reason, payroll_reviewed_at, reviewed_by, payroll_reviewed_by, bp_pf_uan_number, bp_esic_number')
+        .select('employee_id, aad_name, aad_gender, pd_city, submission_status, review_status, review_reason, reviewed_at, payroll_review_status, payroll_review_reason, payroll_reviewed_at, reviewed_by, payroll_reviewed_by, bp_pf_uan_number, bp_esic_number, kyc_pan_verified, kyc_bank_verified, kyc_pan_verification_status, kyc_bank_verification_status')
         .in('employee_id', employeeIds);
       if (formErr) throw formErr;
       formMap = new Map((forms ?? []).map((f) => [f.employee_id, f]));
@@ -1499,9 +1503,37 @@ router.get('/', async (req, res, next) => {
         form_pm_approver_name: f?.reviewed_by ? pmUserNameById.get(f.reviewed_by) ?? null : null,
         form_superadmin_dual_approved: isSuperAdminDualApprovedForm(f, reviewerRoleById),
         form_bp_pf_uan_number: f?.bp_pf_uan_number ?? null,
-        form_bp_esic_number: f?.bp_esic_number ?? null
+        form_bp_esic_number: f?.bp_esic_number ?? null,
+        // 'pan' | 'bank' with a name mismatch still awaiting PM manual verification
+        form_kyc_unverified: f ? kycUnverifiedDocs(f) : [],
+        // How PAN / bank were verified: 'API' | 'PM' | 'UNVERIFIED' | null
+        form_kyc_verification: {
+          pan: f ? kycVerificationType(f, 'pan') : null,
+          bank: f ? kycVerificationType(f, 'bank') : null
+        }
       };
     });
+
+    if (employeeIds.length > 0) {
+      // Offer letter status per employee (PM / PL tables). Best-effort so the list never breaks.
+      try {
+        const { data: clientRow, error: clientRowErr } = await supabaseAdmin
+          .from('clients')
+          .select('*')
+          .eq('id', clientId)
+          .maybeSingle();
+        if (clientRowErr) throw clientRowErr;
+        const summaries = await summarizeOfferLetters({
+          employees: rows,
+          formsByEmployeeId: formMap,
+          client: clientRow
+        });
+        for (const row of out) row.offer_letter = summaries.get(row.id) ?? null;
+      } catch (offerErr) {
+        console.warn('[employees] offer_letter enrich skipped:', offerErr?.message || offerErr);
+        for (const row of out) row.offer_letter = null;
+      }
+    }
 
     if (employeeIds.length > 0) {
       try {
@@ -4257,6 +4289,89 @@ router.post('/:id/payroll-identity-numbers', async (req, res, next) => {
   }
 });
 
+// ---------- Offer letters (PM / PL / Super Admin) ----------
+
+async function requireOfferLetterAccess(req, res, clientId) {
+  if (!clientId) {
+    res.status(400).json({ error: 'client_id is required' });
+    return null;
+  }
+  const owned = await fetchOwnedClient(req, clientId);
+  if (!owned) {
+    res.status(403).json({ error: 'Not authorized for this client' });
+    return null;
+  }
+  return owned;
+}
+
+function sendServiceError(res, next, err) {
+  if (err?.statusCode) {
+    return res.status(err.statusCode).json({ error: err.message, ...(err.problems ? { problems: err.problems } : {}) });
+  }
+  return next(err);
+}
+
+router.get('/:id/offer-letter/preview', async (req, res, next) => {
+  try {
+    const clientId = String(req.query.client_id ?? '').trim();
+    if (!(await requireOfferLetterAccess(req, res, clientId))) return;
+    const out = await previewOfferLetter({ employeeId: req.params.id, clientId, withPdf: false });
+    return res.json({ values: out.values, ctc: out.ctc, problems: out.problems });
+  } catch (err) {
+    return sendServiceError(res, next, err);
+  }
+});
+
+router.get('/:id/offer-letter/preview.pdf', async (req, res, next) => {
+  try {
+    const clientId = String(req.query.client_id ?? '').trim();
+    if (!(await requireOfferLetterAccess(req, res, clientId))) return;
+    const out = await previewOfferLetter({ employeeId: req.params.id, clientId, withPdf: true });
+    if (out.problems.length) return res.status(422).json({ error: out.problems.join('; '), problems: out.problems });
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', 'inline; filename="offer-letter-preview.pdf"');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(out.pdf);
+  } catch (err) {
+    return sendServiceError(res, next, err);
+  }
+});
+
+router.post('/:id/offer-letter/send', async (req, res, next) => {
+  try {
+    const clientId = String(req.body?.client_id ?? '').trim();
+    if (!(await requireOfferLetterAccess(req, res, clientId))) return;
+    const hasExpected = Object.prototype.hasOwnProperty.call(req.body ?? {}, 'expected_current_id');
+    const summary = await sendOfferLetter({
+      employeeId: req.params.id,
+      clientId,
+      actor: { id: req.user.id, role: req.user.role },
+      // The letter the sender was looking at; a newer one sent meanwhile → 409.
+      expectedCurrentId: hasExpected ? String(req.body.expected_current_id ?? '').trim() || null : undefined
+    });
+    return res.json(summary);
+  } catch (err) {
+    return sendServiceError(res, next, err);
+  }
+});
+
+router.get('/:id/offer-letter', async (req, res, next) => {
+  try {
+    const clientId = String(req.query.client_id ?? '').trim();
+    if (!(await requireOfferLetterAccess(req, res, clientId))) return;
+    const { data: emp, error: empErr } = await supabaseAdmin
+      .from('employees')
+      .select('id, client_id')
+      .eq('id', req.params.id)
+      .maybeSingle();
+    if (empErr) throw empErr;
+    if (!emp || emp.client_id !== clientId) return res.status(404).json({ error: 'Employee not found for this client' });
+    return res.json(await getOfferLetterWithUrl(req.params.id));
+  } catch (err) {
+    return sendServiceError(res, next, err);
+  }
+});
+
 router.get('/:id/job-app-form', async (req, res, next) => {
   try {
     const employeeId = req.params.id;
@@ -4325,11 +4440,26 @@ router.get('/:id/job-app-form', async (req, res, next) => {
       }
     }
 
+    const kycVerifierIds = [form.kyc_pan_pm_verified_by, form.kyc_bank_pm_verified_by].filter(
+      (v) => typeof v === 'string' && v
+    );
+    let kycVerifierNameById = new Map();
+    if (kycVerifierIds.length > 0) {
+      const { data: verifiers, error: verifiersErr } = await supabaseAdmin
+        .from('users')
+        .select('id, name')
+        .in('id', Array.from(new Set(kycVerifierIds)));
+      if (verifiersErr) throw verifiersErr;
+      kycVerifierNameById = new Map((verifiers ?? []).map((u) => [u.id, u.name ?? null]));
+    }
+
     res.json({
       employee: { id: emp.id, name: emp.name },
       form: {
         ...form,
-        client_type: clientTypeOrDefault(owned.client_type)
+        client_type: clientTypeOrDefault(owned.client_type),
+        kyc_pan_pm_verified_by_name: kycVerifierNameById.get(form.kyc_pan_pm_verified_by) ?? null,
+        kyc_bank_pm_verified_by_name: kycVerifierNameById.get(form.kyc_bank_pm_verified_by) ?? null
       },
       previous_correction_rejected_fields: previousCorrectionRejectedFields,
       pm_approver: pmApprover
@@ -4434,11 +4564,24 @@ router.post('/:id/form-review', async (req, res, next) => {
       (f) => CORRECTION_EDITABLE_FIELDS.has(f) && !(skipStatutory && isStatutoryOnboardingField(f))
     );
 
+    // PAN / bank flagged NAME_MISMATCH: approving means the PM verified them manually.
+    const kycUnverified = kycUnverifiedDocs(form);
     if (decisionStatus === 'APPROVED') {
       if (incorrectFromMarks.length > 0) {
         return res.status(400).json({
           error: 'Please verify this field first.',
           details: { incorrect_fields: incorrectFromMarks }
+        });
+      }
+      const confirmedRaw = Array.isArray(req.body?.kyc_mismatch_confirmed) ? req.body.kyc_mismatch_confirmed : [];
+      const confirmed = new Set(confirmedRaw.map((d) => String(d ?? '').trim().toLowerCase()));
+      const notConfirmed = kycUnverified.filter((d) => !confirmed.has(d));
+      if (notConfirmed.length > 0) {
+        return res.status(400).json({
+          error: `Confirm you have manually verified the ${notConfirmed
+            .map((d) => (d === 'pan' ? 'PAN' : 'bank account'))
+            .join(' and ')} details before approving.`,
+          details: { kyc_unverified: notConfirmed }
         });
       }
     }
@@ -4521,6 +4664,16 @@ router.post('/:id/form-review', async (req, res, next) => {
       updated_at: now
     };
     if (decisionStatus === 'APPROVED') {
+      if (kycUnverified.includes('pan')) {
+        formUpdatePayload.kyc_pan_verification_status = KYC_STATUS_PM_VERIFIED;
+        formUpdatePayload.kyc_pan_pm_verified_by = req.user.id;
+        formUpdatePayload.kyc_pan_pm_verified_at = now;
+      }
+      if (kycUnverified.includes('bank')) {
+        formUpdatePayload.kyc_bank_verification_status = KYC_STATUS_PM_VERIFIED;
+        formUpdatePayload.kyc_bank_pm_verified_by = req.user.id;
+        formUpdatePayload.kyc_bank_pm_verified_at = now;
+      }
       if (req.user.role === 'SUPER_ADMIN') {
         formUpdatePayload.payroll_review_status = 'PAYROLL_APPROVED';
         formUpdatePayload.payroll_review_reason = null;
@@ -4592,7 +4745,13 @@ router.post('/:id/form-review', async (req, res, next) => {
       summary: isSuperAdminDualApprove
         ? `Super Admin dual-approved employee ${emp?.name || employeeId}`
         : `PM ${decisionStatus} for employee ${emp?.name || employeeId}`,
-      metadata: { decision_status: decisionStatus, dual_approve: isSuperAdminDualApprove }
+      metadata: {
+        decision_status: decisionStatus,
+        dual_approve: isSuperAdminDualApprove,
+        ...(decisionStatus === 'APPROVED' && kycUnverified.length > 0
+          ? { kyc_manually_verified: kycUnverified }
+          : {})
+      }
     });
 
     return res.json({ form: updatedForm });

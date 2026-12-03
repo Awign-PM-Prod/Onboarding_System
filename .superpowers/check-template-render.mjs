@@ -1,0 +1,11 @@
+const base = new URL('../backend/src/', import.meta.url);
+const { supabaseAdmin: db } = await import(new URL('supabase.js', base));
+const { fillTemplate } = await import(new URL('utils/offerLetterTemplate.js', base));
+const { docxToPdf } = await import(new URL('utils/offerLetterPdf.js', base));
+const { SAMPLE_OFFER_LETTER_VALUES } = await import(new URL('utils/offerLetterRules.js', base));
+const { PDFDocument } = await import(new URL('../backend/node_modules/pdf-lib/cjs/index.js', import.meta.url));
+const { data: t } = await db.from('offer_letter_templates').select('*').eq('is_active', true).single();
+const { data: blob, error } = await db.storage.from('offer-letters').download(t.docx_path);
+if (error) throw error;
+const pdf = await docxToPdf(await fillTemplate(Buffer.from(await blob.arrayBuffer()), SAMPLE_OFFER_LETTER_VALUES));
+console.log(`active v${t.version} at ${t.docx_path}: ${t.placeholders.length} placeholders; preview PDF ${(pdf.length / 1024).toFixed(0)} KB, ${(await PDFDocument.load(pdf)).getPageCount()} pages`);

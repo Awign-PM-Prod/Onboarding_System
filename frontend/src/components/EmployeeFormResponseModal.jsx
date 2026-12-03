@@ -2,6 +2,11 @@ import { useEffect, useMemo, useState } from 'react';
 import ModalOverlay from './ModalOverlay';
 import { Z_MODAL_NESTED } from '../lib/zIndex';
 import { isNonComplianceClient, isStatutoryOnboardingField } from '../lib/clientType';
+import KycVerificationBadge from './KycVerificationBadge';
+import { kycVerificationType } from '../lib/kycVerification';
+
+/** Field row that carries the verification-type badge for each KYC document. */
+const KYC_BADGE_FIELD_DOC = { kyc_pan_number: 'pan', kyc_account_number: 'bank' };
 
 const HIDDEN_KEYS = new Set([
   'id',
@@ -324,6 +329,185 @@ function FieldIncorrectToggle({ fieldLabel, mark, onToggle }) {
   );
 }
 
+/* ---------- PAN / bank name-mismatch (manual verification) ---------- */
+
+const KYC_DOC_CONFIG = {
+  pan: {
+    title: 'PAN',
+    statusKey: 'kyc_pan_verification_status',
+    registryLabel: 'Income Tax records',
+    documentLabel: 'PAN card (OCR)',
+    documentTabKey: 'kyc_pan_card_url',
+    viewLabel: 'View PAN card',
+    confirmText: 'I compared these details with the PAN card and confirm the PAN belongs to this candidate.',
+  },
+  bank: {
+    title: 'Bank account',
+    statusKey: 'kyc_bank_verification_status',
+    registryLabel: 'Bank records',
+    documentLabel: 'Passbook / cheque (OCR)',
+    documentTabKey: 'kyc_bank_passbook_url',
+    viewLabel: 'View passbook / cheque',
+    confirmText: 'I compared these details with the passbook / cheque and confirm the account belongs to this candidate.',
+  },
+};
+
+function kycDocStatus(form, doc) {
+  return String(form?.[KYC_DOC_CONFIG[doc].statusKey] ?? '').trim().toUpperCase();
+}
+
+function nameTokens(name) {
+  return String(name ?? '')
+    .toLowerCase()
+    .replace(/[^a-z\s]/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+/** Name with each word green if it appears in the Aadhaar name, red if not. */
+function HighlightedName({ name, aadhaarName }) {
+  const raw = String(name ?? '').trim();
+  if (!raw) return <span className="italic text-slate-400">Could not read</span>;
+  const aadhaarSet = new Set(nameTokens(aadhaarName));
+  return (
+    <span className="font-medium">
+      {raw.split(/\s+/).map((word, i) => {
+        const tokens = nameTokens(word);
+        const matched = tokens.length > 0 && tokens.every((t) => aadhaarSet.has(t));
+        return (
+          <span
+            key={`${word}-${i}`}
+            className={matched ? 'text-emerald-700' : 'rounded bg-rose-100 px-0.5 text-rose-700'}
+          >
+            {word}
+            {i < raw.split(/\s+/).length - 1 ? ' ' : ''}
+          </span>
+        );
+      })}
+    </span>
+  );
+}
+
+function NumberCompare({ entered, ocr }) {
+  const e = String(entered ?? '').replace(/\s/g, '').toUpperCase();
+  const o = String(ocr ?? '').replace(/\s/g, '').toUpperCase();
+  if (!o) return <span className="italic text-slate-400">Could not read</span>;
+  const same = e && e === o;
+  return (
+    <span className={`font-mono ${same ? 'text-emerald-700' : 'font-semibold text-rose-700'}`}>
+      {o} {same ? '✓ matches' : '✗ does not match'}
+    </span>
+  );
+}
+
+function KycMismatchPanel({ form, docs, confirmed, onToggleConfirm, canConfirm, onViewDocument }) {
+  return (
+    <div className="mb-5 space-y-3">
+      {docs.map((doc) => {
+        const cfg = KYC_DOC_CONFIG[doc];
+        const status = kycDocStatus(form, doc);
+        const unverified = status === 'NAME_MISMATCH';
+        const verifiedBy = form?.[`kyc_${doc}_pm_verified_by_name`];
+        const verifiedAt = form?.[`kyc_${doc}_pm_verified_at`];
+        const rows =
+          doc === 'pan'
+            ? [
+                { label: 'PAN number', entered: form?.kyc_pan_number, ocr: <NumberCompare entered={form?.kyc_pan_number} ocr={form?.kyc_pan_ocr_number} /> },
+              ]
+            : [
+                { label: 'Account number', entered: form?.kyc_account_number, ocr: <NumberCompare entered={form?.kyc_account_number} ocr={form?.kyc_bank_ocr_account_number} /> },
+                { label: 'IFSC', entered: form?.kyc_ifsc_code, ocr: <NumberCompare entered={form?.kyc_ifsc_code} ocr={form?.kyc_bank_ocr_ifsc} /> },
+              ];
+        const apiName = doc === 'pan' ? form?.kyc_pan_api_name : form?.kyc_bank_api_name;
+        const ocrName = doc === 'pan' ? form?.kyc_pan_ocr_name : form?.kyc_bank_ocr_name;
+        return (
+          <section
+            key={doc}
+            className={`rounded-xl border-2 p-4 ${unverified ? 'border-rose-400 bg-rose-50' : 'border-amber-300 bg-amber-50'}`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-slate-900">
+                  {cfg.title}: name does not match Aadhaar
+                </h3>
+                <KycVerificationBadge
+                  type={unverified ? 'UNVERIFIED' : 'PM'}
+                  doc={doc}
+                  verifiedBy={verifiedBy}
+                  verifiedAt={verifiedAt}
+                  compact
+                />
+              </div>
+              {onViewDocument && (
+                <button
+                  type="button"
+                  onClick={() => onViewDocument(cfg.documentTabKey)}
+                  className="text-sm font-medium text-indigo-700 underline underline-offset-2 hover:text-indigo-900"
+                >
+                  {cfg.viewLabel}
+                </button>
+              )}
+            </div>
+            <p className="mt-1 text-xs text-slate-700">
+              {unverified
+                ? `The ${cfg.title.toLowerCase()} exists, but the registered name differs from the Aadhaar name. This is not a normal API verification. Compare the details below with the uploaded document.`
+                : `Verified manually by ${verifiedBy || 'Program Manager'}${
+                    verifiedAt ? ` on ${new Date(verifiedAt).toLocaleDateString()}` : ''
+                  }, not by the ${cfg.registryLabel.toLowerCase()} name match.`}
+            </p>
+            <div className="mt-3 overflow-x-auto">
+              <table className="w-full min-w-[480px] text-left text-sm">
+                <thead>
+                  <tr className="text-xs uppercase tracking-wide text-slate-500">
+                    <th className="py-1 pr-3 font-semibold" />
+                    <th className="py-1 pr-3 font-semibold">Aadhaar / entered</th>
+                    <th className="py-1 pr-3 font-semibold">{cfg.registryLabel}</th>
+                    <th className="py-1 font-semibold">{cfg.documentLabel}</th>
+                  </tr>
+                </thead>
+                <tbody className="text-slate-900">
+                  <tr className="border-t border-slate-200/70">
+                    <td className="py-1.5 pr-3 text-xs font-semibold uppercase text-slate-500">Name</td>
+                    <td className="py-1.5 pr-3 font-medium">{form?.aad_name || '-'}</td>
+                    <td className="py-1.5 pr-3">
+                      <HighlightedName name={apiName} aadhaarName={form?.aad_name} />
+                    </td>
+                    <td className="py-1.5">
+                      <HighlightedName name={ocrName} aadhaarName={form?.aad_name} />
+                    </td>
+                  </tr>
+                  {rows.map((r) => (
+                    <tr key={r.label} className="border-t border-slate-200/70">
+                      <td className="py-1.5 pr-3 text-xs font-semibold uppercase text-slate-500">{r.label}</td>
+                      <td className="py-1.5 pr-3 font-mono">{r.entered || '-'}</td>
+                      <td className="py-1.5 pr-3 text-slate-400">-</td>
+                      <td className="py-1.5">{r.ocr}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p className="mt-2 text-xs text-slate-500">
+              Green words appear in the Aadhaar name; red words do not. OCR is automated and can misread, so always check the image.
+            </p>
+            {unverified && canConfirm && (
+              <label className="mt-3 flex items-start gap-2 text-sm font-medium text-slate-900">
+                <input
+                  type="checkbox"
+                  checked={Boolean(confirmed?.[doc])}
+                  onChange={() => onToggleConfirm(doc)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                />
+                <span>{cfg.confirmText}</span>
+              </label>
+            )}
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
 export default function EmployeeFormResponseModal({
   open,
   onClose,
@@ -351,6 +535,7 @@ export default function EmployeeFormResponseModal({
   const [rejectReason, setRejectReason] = useState('');
   const [rejectConfirmError, setRejectConfirmError] = useState('');
   const [activeDocumentTabId, setActiveDocumentTabId] = useState('');
+  const [kycConfirmed, setKycConfirmed] = useState({});
 
   useEffect(() => {
     if (open) {
@@ -363,6 +548,7 @@ export default function EmployeeFormResponseModal({
       }
       setDecisionReason('');
       setDecisionError('');
+      setKycConfirmed({});
       setRejectConfirmOpen(false);
       setRejectReason('');
       setRejectConfirmError('');
@@ -430,6 +616,22 @@ export default function EmployeeFormResponseModal({
     setDecisionError('');
   };
 
+  const kycMismatchDocs = ['pan', 'bank'].filter((doc) => {
+    const st = kycDocStatus(form, doc);
+    return st === 'NAME_MISMATCH' || st === 'PM_VERIFIED';
+  });
+  const kycUnverifiedDocs = kycMismatchDocs.filter((doc) => kycDocStatus(form, doc) === 'NAME_MISMATCH');
+  const kycConfirmPending =
+    !isPayrollMode && kycUnverifiedDocs.some((doc) => !kycConfirmed[doc]);
+  const toggleKycConfirmed = (doc) => {
+    setKycConfirmed((prev) => ({ ...prev, [doc]: !prev[doc] }));
+    setDecisionError('');
+  };
+  const viewDocumentField = (fieldKey) => {
+    const tab = documentTabs.find((t) => t.fieldKey === fieldKey);
+    if (tab) setActiveDocumentTabId(tab.id);
+  };
+
   const reviewableKeys = keys.filter((k) => PM_MARKABLE_FIELDS.has(k) && hasProvidedValue(k, form?.[k]));
   const incorrectFieldKeys = reviewableKeys.filter((k) => fieldMarks[k] === 'incorrect');
   const incorrectFieldLabels = incorrectFieldKeys.map((k) => prettifyKey(k));
@@ -459,6 +661,10 @@ export default function EmployeeFormResponseModal({
       setDecisionError('Please mark at least one field as incorrect to request correction.');
       return false;
     }
+    if (decisionStatus === 'APPROVED' && kycConfirmPending) {
+      setDecisionError('Verify the highlighted PAN / bank details and tick the confirmation before approving.');
+      return false;
+    }
     const completeFieldMarks = Object.fromEntries(
       reviewableKeys.map((key) => [key, fieldMarks[key] === 'incorrect' ? 'incorrect' : 'correct'])
     );
@@ -467,7 +673,8 @@ export default function EmployeeFormResponseModal({
       decision_status: decisionStatus,
       decision_reason: reason || null,
       rejected_fields: decisionStatus === 'CORRECTION_REQUESTED' ? incorrectFieldKeys : [],
-      field_marks: completeFieldMarks
+      field_marks: completeFieldMarks,
+      kyc_mismatch_confirmed: decisionStatus === 'APPROVED' ? kycUnverifiedDocs.filter((d) => kycConfirmed[d]) : []
     });
     return true;
   };
@@ -571,6 +778,16 @@ export default function EmployeeFormResponseModal({
           {!loading && !error && form && keys.length === 0 && (
             <p className="text-sm text-slate-600">No saved field data on this application.</p>
           )}
+          {!loading && !error && form && kycMismatchDocs.length > 0 && (
+            <KycMismatchPanel
+              form={form}
+              docs={kycMismatchDocs}
+              confirmed={kycConfirmed}
+              onToggleConfirm={toggleKycConfirmed}
+              canConfirm={!isPayrollMode && Boolean(onDecision) && !alreadyApprovedForCorrection}
+              onViewDocument={viewDocumentField}
+            />
+          )}
           {!loading && !error && form && keys.length > 0 && (
             <div className="grid items-start gap-5 lg:grid-cols-2">
               <div className="min-w-0 max-h-[min(58vh,560px)] space-y-5 overflow-y-auto pr-1">
@@ -588,7 +805,19 @@ export default function EmployeeFormResponseModal({
                           <div key={key} className="grid gap-2 py-3 sm:grid-cols-[minmax(0,200px)_1fr] sm:gap-4">
                             <dt className="text-xs font-semibold uppercase tracking-wide text-slate-500">{label}</dt>
                             <dd className="flex min-w-0 flex-col gap-2 text-sm text-slate-900 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
-                              <div className="min-w-0 flex-1 break-all">{formatDisplayValue(key, form[key])}</div>
+                              <div className="min-w-0 flex-1 break-all">
+                                {formatDisplayValue(key, form[key])}
+                                {KYC_BADGE_FIELD_DOC[key] && provided && (
+                                  <div className="mt-1.5 break-normal">
+                                    <KycVerificationBadge
+                                      type={kycVerificationType(form, KYC_BADGE_FIELD_DOC[key])}
+                                      doc={KYC_BADGE_FIELD_DOC[key]}
+                                      verifiedBy={form?.[`kyc_${KYC_BADGE_FIELD_DOC[key]}_pm_verified_by_name`]}
+                                      verifiedAt={form?.[`kyc_${KYC_BADGE_FIELD_DOC[key]}_pm_verified_at`]}
+                                    />
+                                  </div>
+                                )}
+                              </div>
                               {provided && markable && (
                                 <FieldIncorrectToggle
                                   fieldLabel={label}
@@ -724,11 +953,16 @@ export default function EmployeeFormResponseModal({
               </div>
             )}
             <div className={`flex flex-wrap items-center gap-2 ${hasIncorrectMarks ? 'shrink-0 sm:justify-end' : 'justify-end'}`}>
+              {canApprove && kycConfirmPending && (
+                <p className="text-sm font-medium text-rose-700">
+                  Confirm the unverified KYC details above to approve.
+                </p>
+              )}
               {canApprove && (
                 <button
                   type="button"
                   onClick={() => submitDecision('APPROVED')}
-                  disabled={deciding}
+                  disabled={deciding || kycConfirmPending}
                   className="rounded-lg bg-emerald-700 px-6 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
                 >
                   {deciding ? 'Submitting...' : dualApprove && !isPayrollMode ? 'Approve (PM + PL)' : 'Approve'}
