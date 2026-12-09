@@ -21,7 +21,8 @@
     "smoke:offer-template": "node scripts/smoke-offer-letter-template.mjs",
     "smoke:offer-pdf": "node scripts/smoke-offer-letter-pdf.mjs",
     "smoke:offer-emails": "node scripts/smoke-offer-letter-emails.mjs",
-    "smoke:offer-service": "node scripts/smoke-offer-letter-service.mjs"
+    "smoke:offer-service": "node scripts/smoke-offer-letter-service.mjs",
+    "smoke:employee-dump": "node scripts/smoke-employee-dump.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.104.0",

@@ -30,7 +30,15 @@ import {
   filterUsersWithCompletedSetup
 } from '../utils/staffInvite.js';
 import { createStaffInviteUser, resendStaffInvite } from '../utils/createStaffInviteUser.js';
-import { fetchAllRowsByIds, fetchDashboardEmployees } from '../utils/supabasePaginate.js';
+import { fetchAllRows, fetchAllRowsByIds, fetchDashboardEmployees } from '../utils/supabasePaginate.js';
+import {
+  EMPLOYEE_DUMP_FORM_COLUMNS,
+  buildEmployeeDumpCsv,
+  buildEmployeeDumpRow,
+  isPlApproved,
+  matchesStatusFilter,
+  parseEmployeeDumpQuery
+} from '../utils/employeeDump.js';
 import { isNonComplianceClient } from '../utils/clientType.js';
 import {
   attachProgramManagersToClient,
@@ -528,6 +536,100 @@ router.get('/master-report', async (req, res, next) => {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     return res.send(toCsv(MASTER_REPORT_HEADERS, rows));
+  } catch (err) {
+    next(err);
+  }
+});
+
+const EMPLOYEE_DUMP_EMPLOYEE_COLUMNS =
+  'id, client_id, name, mobile, email, state, region, designation, date_of_joining, joining_status, joining_actual_date, onboarding_status, payroll_pf_uan_number';
+
+// GET /api/super-admin/employee-dump?client_id=&status=&format=count|csv
+// PL-approved employees only (PM APPROVED + PAYROLL_APPROVED), 33 columns from the Employee Dump template.
+router.get('/employee-dump', async (req, res, next) => {
+  try {
+    const parsed = parseEmployeeDumpQuery(req.query);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    const { clientId: filterClientId, status, wantCount } = parsed;
+
+    const clients = await fetchAllRows(() => {
+      let q = supabaseAdmin
+        .from('clients')
+        .select('id, contract_code, client_name, state, contract_end_date')
+        .order('id', { ascending: true });
+      if (filterClientId) q = q.eq('id', filterClientId);
+      return q;
+    });
+    const clientMap = new Map(clients.map((c) => [c.id, c]));
+
+    const employees = await fetchAllRowsByIds(
+      (ids) =>
+        supabaseAdmin
+          .from('employees')
+          .select(EMPLOYEE_DUMP_EMPLOYEE_COLUMNS)
+          .in('client_id', ids)
+          .neq('onboarding_status', 'AVAILABLE')
+          .order('id', { ascending: true }),
+      [...clientMap.keys()]
+    );
+
+    // Approval filter runs in SQL so large dumps only pull approved forms;
+    // count mode needs no PII, so it fetches only the status columns.
+    const forms = await fetchAllRowsByIds(
+      (ids) =>
+        supabaseAdmin
+          .from('job_app_form')
+          .select(wantCount ? 'employee_id, review_status, payroll_review_status' : EMPLOYEE_DUMP_FORM_COLUMNS.join(', '))
+          .in('employee_id', ids)
+          .eq('review_status', 'APPROVED')
+          .eq('payroll_review_status', 'PAYROLL_APPROVED')
+          .order('employee_id', { ascending: true }),
+      employees.map((e) => e.id)
+    );
+    const formMap = new Map(forms.map((f) => [f.employee_id, f]));
+
+    const selected = employees.filter(
+      (e) => isPlApproved(formMap.get(e.id)) && matchesStatusFilter(e, status)
+    );
+
+    if (wantCount) return res.json({ count: selected.length });
+
+    const assignments = await fetchAllRowsByIds(
+      (ids) =>
+        supabaseAdmin
+          .from('employee_project_assignments')
+          .select('id, employee_id, client_id, assigned_at, left_at')
+          .in('employee_id', ids)
+          .order('id', { ascending: true }),
+      selected.map((e) => e.id)
+    );
+    const assignmentMap = new Map(assignments.map((a) => [`${a.employee_id}:${a.client_id}`, a]));
+
+    const byClientThenName = (a, b) =>
+      String(clientMap.get(a.client_id)?.client_name ?? '').localeCompare(
+        String(clientMap.get(b.client_id)?.client_name ?? '')
+      ) || String(a.name ?? '').localeCompare(String(b.name ?? ''));
+
+    const rows = [...selected].sort(byClientThenName).map((e) =>
+      buildEmployeeDumpRow({
+        employee: e,
+        client: clientMap.get(e.client_id),
+        form: formMap.get(e.id),
+        assignment: assignmentMap.get(`${e.id}:${e.client_id}`) ?? null
+      })
+    );
+
+    await logOrgActivityFromReq(req, {
+      action: 'EMPLOYEE_DUMP_DOWNLOADED',
+      entityType: 'employees',
+      clientId: filterClientId,
+      summary: `Downloaded employee dump (${rows.length} rows)`,
+      metadata: { status, row_count: rows.length }
+    });
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="employee-dump.csv"');
+    return res.send(buildEmployeeDumpCsv(rows));
   } catch (err) {
     next(err);
   }

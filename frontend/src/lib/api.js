@@ -28,6 +28,8 @@ const REQUEST_TIMEOUT_MS = 15_000;
 const BANK_VERIFY_TIMEOUT_MS = 60_000;
 const ATTENDANCE_UPLOAD_TIMEOUT_MS = 120_000;
 const ATTENDANCE_GET_TIMEOUT_MS = 60_000;
+/** All-clients employee dump pages through every employee; allow well past the default 15s. */
+const EMPLOYEE_DUMP_TIMEOUT_MS = 120_000;
 
 async function fetchWithTimeout(url, options, timeoutMs = REQUEST_TIMEOUT_MS) {
   const controller = new AbortController();
@@ -691,6 +693,16 @@ export const api = {
   downloadSuperAdminMasterReport: (clientId) => {
     const q = clientId ? `?client_id=${encodeURIComponent(clientId)}` : '';
     return fileRequest(`/api/super-admin/master-report${q}`);
+  },
+  getEmployeeDumpCount: ({ clientId, status } = {}) => {
+    const q = new URLSearchParams({ format: 'count', status: status || '' });
+    if (clientId) q.set('client_id', clientId);
+    return request(`/api/super-admin/employee-dump?${q.toString()}`, {}, EMPLOYEE_DUMP_TIMEOUT_MS);
+  },
+  downloadEmployeeDump: ({ clientId, status } = {}) => {
+    const q = new URLSearchParams({ status: status || '' });
+    if (clientId) q.set('client_id', clientId);
+    return fileRequest(`/api/super-admin/employee-dump?${q.toString()}`, {}, EMPLOYEE_DUMP_TIMEOUT_MS);
   },
   listSuperAdminActivity: ({ limit = 50, cursor, client_id, action, actor_role, from, to } = {}) => {
     const q = new URLSearchParams();

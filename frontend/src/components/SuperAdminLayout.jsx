@@ -233,6 +233,7 @@ function SuperAdminLayoutInner() {
   const isRegionZonesPage = pathname.startsWith('/super-admin/region-zones');
   const isTaskRemindersPage = pathname.startsWith('/super-admin/task-reminders');
   const isBulkAlertsPage = pathname.startsWith('/super-admin/bulk-alerts');
+  const isEmployeeDumpPage = pathname.startsWith('/super-admin/employee-dump');
   const isStaffAccountsPage = pathname.startsWith('/super-admin/staff-accounts');
   const isOnboardingPage = /\/client\/[^/]+\/onboarding(\/|$)/.test(pathname);
 
@@ -374,6 +375,14 @@ function SuperAdminLayoutInner() {
       label: 'Bulk Alerts',
       active: isBulkAlertsPage,
       icon: <IconBulkAlerts className="h-full w-full" />,
+      onClick: () => setPanelOpenPersist(false)
+    },
+    {
+      id: 'employee-dump',
+      to: '/super-admin/employee-dump',
+      label: 'Employee Dump',
+      active: isEmployeeDumpPage,
+      icon: <IconDocument className="h-full w-full" />,
       onClick: () => setPanelOpenPersist(false)
     },
     {

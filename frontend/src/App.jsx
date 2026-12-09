@@ -31,6 +31,7 @@ import SuperAdminHolidayCalendarPage from './pages/SuperAdminHolidayCalendarPage
 import SuperAdminLeaveConfigPage from './pages/SuperAdminLeaveConfigPage';
 import SuperAdminRegionZonesPage from './pages/SuperAdminRegionZonesPage';
 import SuperAdminTaskRemindersPage from './pages/SuperAdminTaskRemindersPage';
+import SuperAdminEmployeeDumpPage from './pages/SuperAdminEmployeeDumpPage';
 import SuperAdminMailTrackerPage from './pages/SuperAdminMailTrackerPage';
 import SuperAdminStaffAccountsPage from './pages/SuperAdminStaffAccountsPage';
 import SetPasswordPage from './pages/SetPasswordPage';
@@ -168,6 +169,7 @@ export default function App() {
         <Route path="region-zones" element={<SuperAdminRegionZonesPage />} />
         <Route path="task-reminders" element={<SuperAdminTaskRemindersPage />} />
         <Route path="bulk-alerts" element={<PmBulkAlertsPage />} />
+        <Route path="employee-dump" element={<SuperAdminEmployeeDumpPage />} />
         <Route path="staff-accounts" element={<SuperAdminStaffAccountsPage />} />
         <Route path="staff-accounts/new" element={<ProgramManagerForm />} />
         <Route path="staff-accounts/new-payroll-lead" element={<ProgramManagerForm />} />
