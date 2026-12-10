@@ -36,9 +36,20 @@ import {
   buildEmployeeDumpCsv,
   buildEmployeeDumpRow,
   isPlApproved,
+  isUuid,
   matchesStatusFilter,
   parseEmployeeDumpQuery
 } from '../utils/employeeDump.js';
+import {
+  KYC_DOCUMENT_FIELDS,
+  createDrainWaiter,
+  kycZipContentDisposition,
+  withTimeout,
+  kycFilesForEmployee,
+  kycFolderName,
+  storageObjectFromUrl,
+  writeKycZip
+} from '../utils/kycZip.js';
 import { isNonComplianceClient } from '../utils/clientType.js';
 import {
   attachProgramManagersToClient,
@@ -631,6 +642,126 @@ router.get('/employee-dump', async (req, res, next) => {
     res.setHeader('Content-Disposition', 'attachment; filename="employee-dump.csv"');
     return res.send(buildEmployeeDumpCsv(rows));
   } catch (err) {
+    next(err);
+  }
+});
+
+// Per-file storage limit. Kept well under the load balancer's 60s idle timeout (AWS ALB default),
+// which would otherwise drop the whole download if one file hung with no bytes sent.
+const KYC_FILE_TIMEOUT_MS = 30_000;
+// Files fetched from storage at once; ~3–5x faster than one at a time, memory ≈ this many files.
+const KYC_FETCH_CONCURRENCY = 5;
+
+// GET /api/super-admin/clients/:id/kyc-zip
+// Zip of PL-approved employees' uploaded onboarding documents + signed offer letters, one folder per employee.
+router.get('/clients/:id/kyc-zip', async (req, res, next) => {
+  const clientId = String(req.params.id ?? '').trim();
+  try {
+    if (!isUuid(clientId)) return res.status(400).json({ error: 'Invalid client id.' });
+
+    const { data: client, error: cErr } = await supabaseAdmin
+      .from('clients')
+      .select('id, client_name')
+      .eq('id', clientId)
+      .maybeSingle();
+    if (cErr) throw cErr;
+    if (!client) return res.status(404).json({ error: 'Client not found.' });
+
+    const employees = await fetchAllRows(() =>
+      supabaseAdmin
+        .from('employees')
+        .select('id, name, mobile, onboarding_status')
+        .eq('client_id', clientId)
+        .neq('onboarding_status', 'AVAILABLE')
+        .order('id', { ascending: true })
+    );
+
+    const docColumns = KYC_DOCUMENT_FIELDS.map((d) => d.field);
+    const forms = await fetchAllRowsByIds(
+      (ids) =>
+        supabaseAdmin
+          .from('job_app_form')
+          .select(['employee_id', 'review_status', 'payroll_review_status', ...docColumns].join(', '))
+          .in('employee_id', ids)
+          .eq('review_status', 'APPROVED')
+          .eq('payroll_review_status', 'PAYROLL_APPROVED')
+          .order('employee_id', { ascending: true }),
+      employees.map((e) => e.id)
+    );
+    const formMap = new Map(forms.map((f) => [f.employee_id, f]));
+    const approved = employees
+      .filter((e) => isPlApproved(formMap.get(e.id)))
+      .sort((a, b) => String(a.name ?? '').localeCompare(String(b.name ?? '')));
+    if (approved.length === 0) {
+      return res.status(404).json({ error: 'No PL-approved employees for this client.' });
+    }
+
+    const letters = await fetchAllRowsByIds(
+      (ids) =>
+        supabaseAdmin
+          .from('offer_letters')
+          .select('id, employee_id, signed_pdf_path')
+          .in('employee_id', ids)
+          .eq('client_id', clientId)
+          .eq('status', 'SIGNED')
+          .order('id', { ascending: true }),
+      approved.map((e) => e.id)
+    );
+    const letterMap = new Map(letters.map((l) => [l.employee_id, l]));
+
+    const entries = approved.map((e) => ({
+      folder: kycFolderName(e),
+      files: kycFilesForEmployee(formMap.get(e.id), letterMap.get(e.id))
+    }));
+
+    const fetchFile = async (source) => {
+      const target =
+        source.kind === 'storage'
+          ? { bucket: source.bucket, path: source.path }
+          : storageObjectFromUrl(source.url, process.env.SUPABASE_URL, source.bucket);
+      if (!target) throw new Error('not a storage URL');
+      // A hung storage response must not stall the whole zip: give up on this file after 30s (→ missing-files.txt).
+      const { data, error } = await withTimeout(
+        supabaseAdmin.storage.from(target.bucket).download(target.path),
+        KYC_FILE_TIMEOUT_MS,
+        'storage did not respond within 30 seconds'
+      );
+      if (error) throw new Error(error.message || 'download failed');
+      return new Uint8Array(await data.arrayBuffer());
+    };
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', kycZipContentDisposition(client.client_name));
+    // Resolves on drain, or fails fast if the browser went away (drain would never fire).
+    const drainWaiter = createDrainWaiter(res);
+    let result;
+    try {
+      result = await writeKycZip({
+        entries,
+        fetchFile,
+        write: (chunk) => res.write(chunk),
+        waitForDrain: () => drainWaiter.wait(),
+        concurrency: KYC_FETCH_CONCURRENCY
+      });
+    } finally {
+      drainWaiter.dispose();
+    }
+    res.end();
+
+    await logOrgActivityFromReq(req, {
+      action: 'KYC_ZIP_DOWNLOADED',
+      entityType: 'clients',
+      entityId: clientId,
+      clientId,
+      summary: `Downloaded KYC zip for ${client.client_name} (${approved.length} employees)`,
+      metadata: { employee_count: approved.length, file_count: result.fileCount, missing_count: result.missing.length }
+    });
+  } catch (err) {
+    if (res.headersSent) {
+      console.error('[super-admin/kyc-zip]', err?.message || err);
+      res.destroy(err);
+      return;
+    }
     next(err);
   }
 });

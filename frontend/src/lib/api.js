@@ -30,6 +30,8 @@ const ATTENDANCE_UPLOAD_TIMEOUT_MS = 120_000;
 const ATTENDANCE_GET_TIMEOUT_MS = 60_000;
 /** All-clients employee dump pages through every employee; allow well past the default 15s. */
 const EMPLOYEE_DUMP_TIMEOUT_MS = 120_000;
+/** KYC zip streams every approved employee's documents; big clients can take minutes. */
+const KYC_ZIP_TIMEOUT_MS = 600_000;
 
 async function fetchWithTimeout(url, options, timeoutMs = REQUEST_TIMEOUT_MS) {
   const controller = new AbortController();
@@ -704,6 +706,8 @@ export const api = {
     if (clientId) q.set('client_id', clientId);
     return fileRequest(`/api/super-admin/employee-dump?${q.toString()}`, {}, EMPLOYEE_DUMP_TIMEOUT_MS);
   },
+  downloadClientKycZip: (clientId) =>
+    fileRequest(`/api/super-admin/clients/${encodeURIComponent(clientId)}/kyc-zip`, {}, KYC_ZIP_TIMEOUT_MS),
   listSuperAdminActivity: ({ limit = 50, cursor, client_id, action, actor_role, from, to } = {}) => {
     const q = new URLSearchParams();
     if (limit) q.set('limit', String(limit));

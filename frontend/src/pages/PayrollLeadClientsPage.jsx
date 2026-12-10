@@ -11,6 +11,12 @@ import ClientStatusBadge from '../components/ClientStatusBadge';
 import ClientStatusFilter from '../components/ClientStatusFilter';
 import GlobalSearch from '../components/GlobalSearch';
 import { isClientActive, matchesClientStatusFilter } from '../lib/clientStatus';
+import {
+  kycDownloadErrorMessage,
+  kycZipFilename,
+  withDownloadingId,
+  withoutDownloadingId
+} from '../lib/kycZip';
 
 function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
@@ -74,6 +80,34 @@ const ROW_BTN_NEUTRAL = `${ROW_BTN_BASE} border-slate-300 bg-white text-slate-70
 const ROW_BTN_DANGER = `${ROW_BTN_BASE} border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100`;
 const ROW_BTN_SUCCESS = `${ROW_BTN_BASE} border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100`;
 
+function DownloadIcon({ spinning = false }) {
+  if (spinning) {
+    return (
+      <svg viewBox="0 0 24 24" fill="none" className="h-4 w-4 animate-spin" aria-hidden>
+        <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth={2} opacity={0.25} />
+        <path d="M21 12a9 9 0 00-9-9" stroke="currentColor" strokeWidth={2} strokeLinecap="round" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className="h-4 w-4"
+      aria-hidden
+    >
+      <path d="M12 3v12" />
+      <path d="M7.5 10.5L12 15l4.5-4.5" />
+      <path d="M4.5 16.5v2.25A1.75 1.75 0 006.25 20.5h11.5a1.75 1.75 0 001.75-1.75V16.5" />
+    </svg>
+  );
+}
+
 function PencilIcon() {
   return (
     <svg
@@ -122,6 +156,7 @@ export default function PayrollLeadClientsPage() {
   const [sortKey, setSortKey] = useState('');
   const [sortDir, setSortDir] = useState('asc');
   const [exportingId, setExportingId] = useState(null);
+  const [kycDownloadingIds, setKycDownloadingIds] = useState([]);
   const [showImport, setShowImport] = useState(false);
   const [downloadingMaster, setDownloadingMaster] = useState(false);
   const [statusFilter, setStatusFilter] = useState('ALL');
@@ -196,6 +231,19 @@ export default function PayrollLeadClientsPage() {
   useEffect(() => {
     load();
   }, []);
+
+  const downloadKyc = async (client) => {
+    setKycDownloadingIds((ids) => withDownloadingId(ids, client.id));
+    setActionError('');
+    try {
+      const blob = await api.downloadClientKycZip(client.id);
+      downloadBlob(blob, kycZipFilename(client.client_name || client.contract_code));
+    } catch (err) {
+      setActionError(kycDownloadErrorMessage(err));
+    } finally {
+      setKycDownloadingIds((ids) => withoutDownloadingId(ids, client.id));
+    }
+  };
 
   const exportClient = async (client) => {
     setExportingId(client.id);
@@ -458,6 +506,18 @@ export default function PayrollLeadClientsPage() {
                         >
                           {exportingId === c.id ? 'Exporting…' : 'Export'}
                         </button>
+                        {isSuperAdminWorkspace && (
+                          <button
+                            type="button"
+                            onClick={() => downloadKyc(c)}
+                            disabled={kycDownloadingIds.includes(c.id)}
+                            title="Download KYC documents (PL-approved employees)"
+                            aria-label={`Download KYC documents for ${c.client_name}`}
+                            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-slate-300 bg-white text-slate-600 shadow-sm hover:bg-slate-50 hover:text-indigo-700 disabled:opacity-60"
+                          >
+                            <DownloadIcon spinning={kycDownloadingIds.includes(c.id)} />
+                          </button>
+                        )}
                         <Link
                           to={paths.clientEdit(c.id)}
                           title="Edit client"

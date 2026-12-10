@@ -82,6 +82,10 @@ const firstNonEmpty = (...values) => values.map(str).find(Boolean) ?? '';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DUMP_FORMATS = new Set(['', 'csv', 'count']);
 
+export function isUuid(value) {
+  return typeof value === 'string' && UUID_RE.test(value.trim());
+}
+
 /**
  * Validate GET /employee-dump query params.
  * Returns { clientId, status, wantCount } or { error } (→ 400).
