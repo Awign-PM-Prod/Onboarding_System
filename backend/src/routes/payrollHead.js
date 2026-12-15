@@ -8,6 +8,9 @@ import {
   fetchProgramManagersByClientIds
 } from '../utils/clientProgramManagers.js';
 
+import { fetchPayrollLeadsByClientIds } from '../utils/clientPayrollLeads.js';
+import { payrollLeadNames } from '../utils/payrollLeadAllocationCore.js';
+
 const router = Router();
 
 router.use(requireRole('PAYROLL_HEAD'));
@@ -28,7 +31,7 @@ router.get('/clients', async (req, res, next) => {
   try {
     const { data: clients, error } = await supabaseAdmin
       .from('clients')
-      .select('*, program_manager:program_manager_id(id, name, email), creator:created_by(id, name, email)')
+      .select('*, program_manager:program_manager_id(id, name, email)')
       .order('created_at', { ascending: false });
     if (error) throw error;
 
@@ -51,12 +54,15 @@ router.get('/clients', async (req, res, next) => {
       });
     }
 
-    const managersByClient = await fetchProgramManagersByClientIds(ids);
+    const [managersByClient, leadsByClient] = await Promise.all([
+      fetchProgramManagersByClientIds(ids),
+      fetchPayrollLeadsByClientIds(ids)
+    ]);
 
     res.json(
       clientRows.map((c) => ({
         ...attachProgramManagersToClient(c, managersByClient.get(c.id) ?? []),
-        payroll_lead_name: c.creator?.name ?? null,
+        payroll_lead_name: payrollLeadNames(leadsByClient.get(c.id)),
         designations: byClient.get(c.id) ?? []
       }))
     );

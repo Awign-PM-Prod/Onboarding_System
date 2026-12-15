@@ -26,6 +26,7 @@ const ACTION_OPTIONS = [
   { value: 'EMPLOYEE_EXITED', label: 'Employee exited' },
   { value: 'EMPLOYEE_REHIRED', label: 'Employee rehired' },
   { value: 'EMPLOYEE_MOBILE_UPDATED', label: 'Employee mobile corrected' },
+  { value: 'EMPLOYEE_NAME_UPDATED', label: 'Employee name updated from Aadhaar' },
   { value: 'ROLE_DETAILS_SET', label: 'Role details set' },
   { value: 'ONBOARDING_INITIATED', label: 'Onboarding initiated' },
   { value: 'JOINING_STATUS_UPDATED', label: 'Joining status updated' },
@@ -50,6 +51,7 @@ const ACTION_OPTIONS = [
   { value: 'PASSWORD_RESET', label: 'Password reset' },
   { value: 'PASSWORD_RESET_REJECTED', label: 'Password reset rejected' },
   { value: 'STAFF_INVITE_RESENT', label: 'Staff invite resent' },
+  { value: 'PL_CLIENTS_ALLOCATED', label: 'Payroll Lead clients changed' },
   { value: 'STAFF_ACCESS_REVOKED', label: 'Staff access revoked' },
   { value: 'STAFF_ACCESS_RESTORED', label: 'Staff access restored' },
   { value: 'REMAINING_TASK_DIGEST_TRIGGERED', label: 'Task digest triggered' }

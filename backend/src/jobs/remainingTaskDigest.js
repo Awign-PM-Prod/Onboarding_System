@@ -324,16 +324,21 @@ async function buildPlDigests(users) {
   const plUsers = users.filter((u) => u.role === 'PAYROLL_LEAD');
   if (!plUsers.length) return [];
 
+  const allocations = await fetchInBatches(
+    'client_payroll_leads',
+    'client_id, payroll_lead_id',
+    'payroll_lead_id',
+    plUsers.map((u) => u.id)
+  );
   const clients = await fetchInBatches(
     'clients',
-    'id, client_name, created_by, client_type',
-    'created_by',
-    plUsers.map((u) => u.id)
+    'id, client_name, client_type',
+    'id',
+    [...new Set(allocations.map((a) => a.client_id))]
   );
   if (!clients.length) return [];
 
   const clientIds = clients.map((c) => c.id);
-  const clientToPl = new Map(clients.map((c) => [c.id, c.created_by]));
 
   const employees = await fetchInBatches(
     'employees',
@@ -361,17 +366,11 @@ async function buildPlDigests(users) {
     clients.filter((c) => isNonComplianceClient(c)).map((c) => c.id)
   );
 
-  const byPl = new Map();
-  for (const client of clients) {
-    if (!byPl.has(client.created_by)) byPl.set(client.created_by, new Map());
-    byPl.get(client.created_by).set(client.id, emptyPlClientBucket(client));
-  }
+  // One bucket per client, shared by every lead allocated to it.
+  const bucketByClient = new Map(clients.map((c) => [c.id, emptyPlClientBucket(c)]));
 
   for (const emp of employees) {
-    const plId = clientToPl.get(emp.client_id);
-    const clientMap = byPl.get(plId);
-    if (!clientMap) continue;
-    const bucket = clientMap.get(emp.client_id);
+    const bucket = bucketByClient.get(emp.client_id);
     if (!bucket) continue;
 
     const form = formMap.get(emp.id);
@@ -391,20 +390,17 @@ async function buildPlDigests(users) {
   }
 
   for (const sheet of sheets) {
-    const plId = clientToPl.get(sheet.client_id);
-    const clientMap = byPl.get(plId);
-    if (!clientMap) continue;
-    const bucket = clientMap.get(sheet.client_id);
+    const bucket = bucketByClient.get(sheet.client_id);
     if (!bucket) continue;
     bucket.unlock_pending += 1;
   }
 
   const digests = [];
   for (const user of plUsers) {
-    const clientMap = byPl.get(user.id);
-    if (!clientMap) continue;
-    const actionableClients = Array.from(clientMap.values())
-      .filter((c) => plActionableTotal(c) > 0)
+    const actionableClients = allocations
+      .filter((a) => a.payroll_lead_id === user.id)
+      .map((a) => bucketByClient.get(a.client_id))
+      .filter((c) => c && plActionableTotal(c) > 0)
       .sort((a, b) => a.client_name.localeCompare(b.client_name));
     if (!actionableClients.length) continue;
     digests.push({

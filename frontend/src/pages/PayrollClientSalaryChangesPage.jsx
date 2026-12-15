@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { api } from '../lib/api';
 import { formatPayAmount } from '../lib/formatPay';
+import { isViewOnlyForLead } from '../lib/payrollLeadAllocation';
 import ModalOverlay from '../components/ModalOverlay';
 
 function formatWhen(iso) {
@@ -40,6 +41,8 @@ export default function PayrollClientSalaryChangesPage() {
   const [decisionError, setDecisionError] = useState('');
 
   const client = useMemo(() => clients.find((c) => c.id === id) || null, [clients, id]);
+
+  const viewOnly = isViewOnlyForLead(client);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -199,7 +202,7 @@ export default function PayrollClientSalaryChangesPage() {
                       onClick={() => openReview(row)}
                       className="rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-700"
                     >
-                      Review
+                      {viewOnly ? 'View' : 'Review'}
                     </button>
                   </td>
                 </tr>
@@ -214,7 +217,7 @@ export default function PayrollClientSalaryChangesPage() {
           <div className="mx-auto w-full max-w-2xl rounded-lg bg-white shadow-lg">
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3">
               <h3 className="font-semibold text-slate-900">
-                Review salary change — {reviewRow.employee_name || ''}
+                {viewOnly ? 'Salary change' : 'Review salary change'} — {reviewRow.employee_name || ''}
               </h3>
               <button
                 type="button"
@@ -279,7 +282,7 @@ export default function PayrollClientSalaryChangesPage() {
                 )}
               </div>
 
-              <div>
+              {!viewOnly && <div>
                 <label className="mb-1 block text-sm font-medium text-slate-700">
                   Review note {reviewNote.trim() ? '' : '(required to reject)'}
                 </label>
@@ -290,7 +293,7 @@ export default function PayrollClientSalaryChangesPage() {
                   className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-300"
                   placeholder="Optional on approve. Required when rejecting."
                 />
-              </div>
+              </div>}
               {decisionError && <p className="text-sm text-rose-600">{decisionError}</p>}
               <div className="flex justify-end gap-2 pt-1">
                 <button
@@ -301,6 +304,7 @@ export default function PayrollClientSalaryChangesPage() {
                 >
                   Close
                 </button>
+                {!viewOnly && <>
                 <button
                   type="button"
                   onClick={() => submitDecision('REJECTED')}
@@ -317,6 +321,7 @@ export default function PayrollClientSalaryChangesPage() {
                 >
                   {decisionLoading ? 'Submitting...' : 'Approve'}
                 </button>
+                </>}
               </div>
             </div>
           </div>

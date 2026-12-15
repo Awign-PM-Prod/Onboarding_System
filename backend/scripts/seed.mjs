@@ -203,6 +203,11 @@ async function ensureClient(c) {
     .single();
   if (insertErr) throw new Error(`insert client ${c.contract_code}: ${insertErr.message}`);
 
+  const { error: plErr } = await admin
+    .from('client_payroll_leads')
+    .insert({ client_id: inserted.id, payroll_lead_id: PAYROLL_LEAD_ID });
+  if (plErr) throw new Error(`allocate Payroll Lead for ${c.contract_code}: ${plErr.message}`);
+
   if (c.designations?.length) {
     const rows = c.designations.map(name => ({ client_id: inserted.id, name }));
     const { error: dErr } = await admin.from('designations').insert(rows);

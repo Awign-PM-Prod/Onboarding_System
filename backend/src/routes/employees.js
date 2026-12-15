@@ -10,6 +10,8 @@ import { logOrgActivityFromReq } from '../utils/orgActivityLog.js';
 import { applyCushion, normalizeRegionName, normalizeWageZone } from '../utils/wageConfig.js';
 import { listAccessibleClientIds } from '../utils/roleAccess.js';
 import { isProgramManagerForClient } from '../utils/clientProgramManagers.js';
+import { canReviewClientAsLead } from '../utils/clientPayrollLeads.js';
+import { NOT_ALLOCATED_ERROR } from '../utils/payrollLeadAllocationCore.js';
 import { invokeResendEmail } from '../utils/sendEmail.js';
 import { logMailSendEvents } from '../utils/mailSendEvents.js';
 import { fetchMinMonthlyWage } from '../utils/wageMinimums.js';
@@ -50,6 +52,7 @@ import {
   kycUnverifiedDocs,
   kycVerificationType,
 } from '../utils/kycNameMismatch.js';
+import { planNameUpdate, planRehireName } from '../utils/aadhaarNameSync.js';
 
 const router = Router();
 
@@ -1780,6 +1783,9 @@ router.post('/salary-change-requests/:requestId/review', async (req, res, next) 
 
     const ownedPl = await fetchPayrollLeadOwnedClient(req, row.client_id);
     if (!ownedPl) return res.status(403).json({ error: 'Not authorized for this client' });
+    if (!(await canReviewClientAsLead({ id: req.user.id, role: req.user.role }, row.client_id))) {
+      return res.status(403).json({ error: NOT_ALLOCATED_ERROR });
+    }
 
     const now = new Date().toISOString();
     if (decision === 'APPROVED') {
@@ -1867,6 +1873,14 @@ router.post('/salary-change-requests/:requestId/cancel', async (req, res, next) 
 
     const owned = await fetchOwnedClient(req, row.client_id);
     if (!owned) return res.status(403).json({ error: 'Not authorized for this request' });
+    // A Payroll Lead who is not allocated here may only cancel a request they raised themselves.
+    if (
+      req.user.role === 'PAYROLL_LEAD' &&
+      row.requested_by !== req.user.id &&
+      !(await canReviewClientAsLead({ id: req.user.id, role: req.user.role }, row.client_id))
+    ) {
+      return res.status(403).json({ error: NOT_ALLOCATED_ERROR });
+    }
 
     const now = new Date().toISOString();
     const { data: updated, error: updErr } = await supabaseAdmin
@@ -2967,7 +2981,18 @@ router.post('/:id/rehire', async (req, res, next) => {
       client_id: targetClientId,
       onboarding_status: 'AVAILABLE',
     };
-    if (nextName) employeeUpdate.name = nextName;
+    const { data: verifiedForm, error: verifiedFormErr } = await supabaseAdmin
+      .from('job_app_form')
+      .select('aadhaar_verified, aad_name')
+      .eq('employee_id', employeeId)
+      .maybeSingle();
+    if (verifiedFormErr) throw verifiedFormErr;
+    const rehireName = planRehireName({
+      currentName: employeeRow.name,
+      typedName: nextName,
+      form: verifiedForm,
+    });
+    if (rehireName) employeeUpdate.name = rehireName;
     if (nextEmail) employeeUpdate.email = nextEmail;
 
     const { data: updatedEmployee, error: employeeUpdateErr } = await supabaseAdmin
@@ -4453,10 +4478,17 @@ router.get('/:id/job-app-form', async (req, res, next) => {
       kycVerifierNameById = new Map((verifiers ?? []).map((u) => [u.id, u.name ?? null]));
     }
 
+    const namePlan = planNameUpdate(emp.name, form);
+    const nameChangePending =
+      namePlan.action === 'confirm' && String(form.review_status ?? '').trim().toUpperCase() !== 'APPROVED'
+        ? { current_name: emp.name, aadhaar_name: namePlan.name }
+        : null;
+
     res.json({
       employee: { id: emp.id, name: emp.name },
       form: {
         ...form,
+        name_change_pending: nameChangePending,
         client_type: clientTypeOrDefault(owned.client_type),
         kyc_pan_pm_verified_by_name: kycVerifierNameById.get(form.kyc_pan_pm_verified_by) ?? null,
         kyc_bank_pm_verified_by_name: kycVerifierNameById.get(form.kyc_bank_pm_verified_by) ?? null
@@ -4566,6 +4598,8 @@ router.post('/:id/form-review', async (req, res, next) => {
 
     // PAN / bank flagged NAME_MISMATCH: approving means the PM verified them manually.
     const kycUnverified = kycUnverifiedDocs(form);
+    // Drastic name change from Aadhaar: approving means the PM confirmed it is the same person.
+    const namePlan = planNameUpdate(emp.name, form);
     if (decisionStatus === 'APPROVED') {
       if (incorrectFromMarks.length > 0) {
         return res.status(400).json({
@@ -4582,6 +4616,12 @@ router.post('/:id/form-review', async (req, res, next) => {
             .map((d) => (d === 'pan' ? 'PAN' : 'bank account'))
             .join(' and ')} details before approving.`,
           details: { kyc_unverified: notConfirmed }
+        });
+      }
+      if (namePlan.action === 'confirm' && req.body?.name_change_confirmed !== true) {
+        return res.status(400).json({
+          error: `Confirm that ${emp.name} and ${namePlan.name} (Aadhaar name) are the same person before approving.`,
+          details: { name_change_pending: { current_name: emp.name, aadhaar_name: namePlan.name } }
         });
       }
     }
@@ -4620,6 +4660,31 @@ router.post('/:id/form-review', async (req, res, next) => {
     const reviewStatus = decisionStatus;
     const nextEditableFields = decisionStatus === 'CORRECTION_REQUESTED' ? correctionEligibleRejectedFields : [];
     const nextReason = decisionStatus === 'APPROVED' ? null : decisionReason || null;
+
+    // Before the approval is saved, so a failure here can simply be retried.
+    const applyAadhaarName = decisionStatus === 'APPROVED' && namePlan.action !== 'none';
+    if (applyAadhaarName) {
+      const oldName = emp.name;
+      const { error: nameErr } = await supabaseAdmin
+        .from('employees')
+        .update({ name: namePlan.name })
+        .eq('id', employeeId);
+      if (nameErr) throw nameErr;
+      emp.name = namePlan.name;
+      await logOrgActivityFromReq(req, {
+        action: 'EMPLOYEE_NAME_UPDATED',
+        entityType: 'employee',
+        entityId: employeeId,
+        clientId: form.client_id,
+        summary: `Updated employee name from ${oldName || '(blank)'} to ${namePlan.name} (as per Aadhaar)`,
+        metadata: {
+          old_name: oldName ?? null,
+          new_name: namePlan.name,
+          source: 'review',
+          confirmed_by_reviewer: namePlan.action === 'confirm'
+        }
+      });
+    }
 
     const { error: reviewInsertErr } = await supabaseAdmin
       .from('job_app_form_reviews')
@@ -4663,6 +4728,7 @@ router.post('/:id/form-review', async (req, res, next) => {
       reviewed_at: now,
       updated_at: now
     };
+    if (applyAadhaarName) formUpdatePayload.name = namePlan.name;
     if (decisionStatus === 'APPROVED') {
       if (kycUnverified.includes('pan')) {
         formUpdatePayload.kyc_pan_verification_status = KYC_STATUS_PM_VERIFIED;
@@ -4781,6 +4847,9 @@ router.post('/:id/payroll-form-review', async (req, res, next) => {
 
     const ownedPl = await fetchPayrollLeadOwnedClient(req, clientId);
     if (!ownedPl) return res.status(403).json({ error: 'Not authorized for this client' });
+    if (!(await canReviewClientAsLead({ id: req.user.id, role: req.user.role }, clientId))) {
+      return res.status(403).json({ error: NOT_ALLOCATED_ERROR });
+    }
 
     const { data: emp, error: empErr } = await supabaseAdmin
       .from('employees')

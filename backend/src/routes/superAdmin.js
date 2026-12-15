@@ -40,6 +40,7 @@ import {
   matchesStatusFilter,
   parseEmployeeDumpQuery
 } from '../utils/employeeDump.js';
+import { buildMasterReportCsv, buildMasterReportRow } from '../utils/masterReport.js';
 import {
   KYC_DOCUMENT_FIELDS,
   createDrainWaiter,
@@ -55,6 +56,17 @@ import {
   attachProgramManagersToClient,
   fetchProgramManagersByClientIds
 } from '../utils/clientProgramManagers.js';
+import {
+  allocateClientsToPayrollLead,
+  fetchPayrollLeadsByClientIds,
+  listClientIdsForPayrollLead,
+  removeClientsFromPayrollLead
+} from '../utils/clientPayrollLeads.js';
+import {
+  describeAllocationChange,
+  payrollLeadNames,
+  planAllocationChange
+} from '../utils/payrollLeadAllocationCore.js';
 import {
   getRequestRouting,
   listDojExtendRequests,
@@ -134,20 +146,6 @@ function applyPipelineCounts(target, employeeRow, formRow) {
 
   if (payrollReviewStatus === 'PAYROLL_APPROVED') target.payroll_approved += 1;
   if (payrollReviewStatus === 'PAYROLL_REJECTED') target.payroll_rejected += 1;
-}
-
-function csvEscape(value) {
-  const s = value == null ? '' : String(value);
-  if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
-  return s;
-}
-
-function toCsv(headers, rows) {
-  const lines = [headers.join(',')];
-  for (const row of rows) {
-    lines.push(headers.map((h) => csvEscape(row[h])).join(','));
-  }
-  return `${lines.join('\n')}\n`;
 }
 
 // GET /api/super-admin/dashboard-stats
@@ -325,7 +323,7 @@ router.get('/clients', async (req, res, next) => {
     const { data: clients, error } = await supabaseAdmin
       .from('clients')
       .select(
-        'id, client_name, contract_code, state, entity, created_at, program_manager:program_manager_id(id, name, email), creator:created_by(id, name, email)'
+        'id, client_name, contract_code, state, entity, created_at, program_manager:program_manager_id(id, name, email)'
       )
       .order('created_at', { ascending: false });
     if (error) throw error;
@@ -345,11 +343,15 @@ router.get('/clients', async (req, res, next) => {
       countByClient.set(e.client_id, (countByClient.get(e.client_id) ?? 0) + 1);
     }
 
-    const managersByClient = await fetchProgramManagersByClientIds(ids);
+    const [managersByClient, leadsByClient] = await Promise.all([
+      fetchProgramManagersByClientIds(ids),
+      fetchPayrollLeadsByClientIds(ids)
+    ]);
 
     res.json(
       clientRows.map((c) => {
         const withPms = attachProgramManagersToClient(c, managersByClient.get(c.id) ?? []);
+        const leads = leadsByClient.get(c.id);
         return {
           id: c.id,
           client_name: c.client_name,
@@ -363,8 +365,8 @@ router.get('/clients', async (req, res, next) => {
             || null,
           program_managers: withPms.program_managers,
           program_manager_ids: withPms.program_manager_ids,
-          payroll_lead_name: c.creator?.name ?? null,
-          payroll_lead_email: c.creator?.email ?? null,
+          payroll_lead_name: payrollLeadNames(leads),
+          payroll_lead_email: leads.map((l) => l.email).filter(Boolean).join('; ') || null,
           employee_count: countByClient.get(c.id) ?? 0
         };
       })
@@ -381,14 +383,17 @@ router.get('/clients/:id/employees', async (req, res, next) => {
     const { data: client, error: cErr } = await supabaseAdmin
       .from('clients')
       .select(
-        'id, client_name, contract_code, state, entity, program_manager:program_manager_id(id, name, email), creator:created_by(id, name, email)'
+        'id, client_name, contract_code, state, entity, program_manager:program_manager_id(id, name, email)'
       )
       .eq('id', clientId)
       .maybeSingle();
     if (cErr) throw cErr;
     if (!client) return res.status(404).json({ error: 'Client not found' });
 
-    const managersByClient = await fetchProgramManagersByClientIds([clientId]);
+    const [managersByClient, leadsByClient] = await Promise.all([
+      fetchProgramManagersByClientIds([clientId]),
+      fetchPayrollLeadsByClientIds([clientId])
+    ]);
     const withPms = attachProgramManagersToClient(client, managersByClient.get(clientId) ?? []);
 
     const { data: employees, error: eErr } = await supabaseAdmin
@@ -424,7 +429,7 @@ router.get('/clients/:id/employees', async (req, res, next) => {
         program_manager_name: withPms.program_manager_name,
         program_managers: withPms.program_managers,
         program_manager_ids: withPms.program_manager_ids,
-        payroll_lead_name: client.creator?.name ?? null
+        payroll_lead_name: payrollLeadNames(leadsByClient.get(clientId))
       },
       employees: employeeRows.map((e) => {
         const form = formMap.get(e.id);
@@ -441,103 +446,75 @@ router.get('/clients/:id/employees', async (req, res, next) => {
   }
 });
 
-const MASTER_REPORT_HEADERS = [
-  'client_name',
-  'contract_code',
-  'client_state',
-  'payroll_lead',
-  'program_manager',
-  'emp_code',
-  'employee_name',
-  'mobile',
-  'email',
-  'onboarding_status',
-  'form_submission_status',
-  'pm_review_status',
-  'payroll_review_status',
-  'pay_type',
-  'ctc_type',
-  'ctc_value',
-  'employee_state',
-  'designation',
-  'date_of_joining',
-  'joining_status'
-];
-
 // GET /api/super-admin/master-report?client_id=
+// Every employee regardless of PM / PL approval: the original columns plus the 33 Employee Dump columns.
 router.get('/master-report', async (req, res, next) => {
   try {
     const filterClientId = String(req.query.client_id ?? '').trim() || null;
 
-    let clientQuery = supabaseAdmin
-      .from('clients')
-      .select(
-        'id, client_name, contract_code, state, program_manager:program_manager_id(name), creator:created_by(name)'
+    const clients = await fetchAllRows(() => {
+      let q = supabaseAdmin
+        .from('clients')
+        .select(
+          'id, client_name, contract_code, state, contract_end_date, program_manager:program_manager_id(name)'
+        )
+        .order('id', { ascending: true });
+      if (filterClientId) q = q.eq('id', filterClientId);
+      return q;
+    });
+    const leadsByClient = await fetchPayrollLeadsByClientIds(clients.map((c) => c.id));
+    const clientMap = new Map(
+      clients.map((c) => [c.id, { ...c, payroll_lead_name: payrollLeadNames(leadsByClient.get(c.id)) }])
+    );
+
+    const employees = await fetchAllRows(() => {
+      const q = supabaseAdmin
+        .from('employees')
+        .select(`${EMPLOYEE_DUMP_EMPLOYEE_COLUMNS}, emp_code, pay_type, ctc_type, ctc_value`)
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: true });
+      return filterClientId ? q.eq('client_id', filterClientId) : q.not('client_id', 'is', null);
+    });
+    const employeeIds = employees.map((e) => e.id);
+
+    const [forms, assignments] = await Promise.all([
+      fetchAllRowsByIds(
+        (ids) =>
+          supabaseAdmin
+            .from('job_app_form')
+            .select(['submission_status', ...EMPLOYEE_DUMP_FORM_COLUMNS].join(', '))
+            .in('employee_id', ids)
+            .order('employee_id', { ascending: true }),
+        employeeIds
+      ),
+      fetchAllRowsByIds(
+        (ids) =>
+          supabaseAdmin
+            .from('employee_project_assignments')
+            .select('id, employee_id, client_id, assigned_at, left_at')
+            .in('employee_id', ids)
+            .order('id', { ascending: true }),
+        employeeIds
       )
-      .order('client_name', { ascending: true });
-    if (filterClientId) clientQuery = clientQuery.eq('id', filterClientId);
+    ]);
+    const formMap = new Map(forms.map((f) => [f.employee_id, f]));
+    const assignmentMap = new Map(assignments.map((a) => [`${a.employee_id}:${a.client_id}`, a]));
 
-    const { data: clients, error: cErr } = await clientQuery;
-    if (cErr) throw cErr;
+    const rows = employees.map((e) =>
+      buildMasterReportRow({
+        employee: e,
+        client: clientMap.get(e.client_id),
+        form: formMap.get(e.id),
+        assignment: assignmentMap.get(`${e.id}:${e.client_id}`)
+      })
+    );
 
-    const clientRows = clients ?? [];
-    if (clientRows.length === 0) {
-      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="master-report.csv"');
-      return res.send(toCsv(MASTER_REPORT_HEADERS, []));
-    }
-
-    const clientIds = clientRows.map((c) => c.id);
-    const clientMap = new Map(clientRows.map((c) => [c.id, c]));
-
-    const { data: employees, error: eErr } = await supabaseAdmin
-      .from('employees')
-      .select(
-        'id, client_id, emp_code, name, mobile, email, onboarding_status, pay_type, ctc_type, ctc_value, state, designation, date_of_joining, joining_status'
-      )
-      .in('client_id', clientIds)
-      .order('created_at', { ascending: false });
-    if (eErr) throw eErr;
-
-    const employeeRows = employees ?? [];
-    const employeeIds = employeeRows.map((e) => e.id);
-    const formMap = new Map();
-    if (employeeIds.length > 0) {
-      const { data: forms, error: fErr } = await supabaseAdmin
-        .from('job_app_form')
-        .select('employee_id, submission_status, review_status, payroll_review_status')
-        .in('employee_id', employeeIds);
-      if (fErr) throw fErr;
-      for (const form of forms ?? []) {
-        formMap.set(form.employee_id, form);
-      }
-    }
-
-    const rows = employeeRows.map((e) => {
-      const client = clientMap.get(e.client_id);
-      const form = formMap.get(e.id);
-      return {
-        client_name: client?.client_name ?? '',
-        contract_code: client?.contract_code ?? '',
-        client_state: client?.state ?? '',
-        payroll_lead: client?.creator?.name ?? '',
-        program_manager: client?.program_manager?.name ?? '',
-        emp_code: e.emp_code ?? '',
-        employee_name: e.name ?? '',
-        mobile: e.mobile ?? '',
-        email: e.email ?? '',
-        onboarding_status: e.onboarding_status ?? '',
-        form_submission_status: form?.submission_status ?? '',
-        pm_review_status: form?.review_status ?? '',
-        payroll_review_status: form?.payroll_review_status ?? '',
-        pay_type: e.pay_type ?? '',
-        ctc_type: e.ctc_type ?? '',
-        ctc_value: e.ctc_value ?? '',
-        employee_state: e.state ?? '',
-        designation: e.designation ?? '',
-        date_of_joining: e.date_of_joining ?? '',
-        joining_status: e.joining_status ?? ''
-      };
+    await logOrgActivityFromReq(req, {
+      action: 'MASTER_REPORT_DOWNLOADED',
+      entityType: 'employees',
+      clientId: filterClientId,
+      summary: `Downloaded master report (${rows.length} rows)`,
+      metadata: { row_count: rows.length }
     });
 
     const filename = filterClientId
@@ -546,7 +523,7 @@ router.get('/master-report', async (req, res, next) => {
 
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    return res.send(toCsv(MASTER_REPORT_HEADERS, rows));
+    return res.send(buildMasterReportCsv(rows));
   } catch (err) {
     next(err);
   }
@@ -1468,6 +1445,92 @@ router.post('/payroll-leads', async (req, res, next) => {
     if (err?.status) {
       return res.status(err.status).json({ error: err.message });
     }
+    next(err);
+  }
+});
+
+// GET /api/super-admin/payroll-lead-allocations — every client with its allocated Payroll Leads
+router.get('/payroll-lead-allocations', async (_req, res, next) => {
+  try {
+    const clients = await fetchAllRows(() =>
+      supabaseAdmin
+        .from('clients')
+        .select('id, client_name, contract_code, is_active')
+        .order('client_name', { ascending: true })
+        .order('id', { ascending: true })
+    );
+    const leadsByClient = await fetchPayrollLeadsByClientIds(clients.map((c) => c.id));
+    res.json({ clients: clients.map((c) => ({ ...c, payroll_leads: leadsByClient.get(c.id) })) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/super-admin/payroll-leads/:userId/clients — { add_client_ids, remove_client_ids }
+// Sends only what changed, so two admins editing different clients do not undo each other.
+router.post('/payroll-leads/:userId/clients', async (req, res, next) => {
+  try {
+    const userId = String(req.params.userId ?? '').trim();
+    const add = req.body?.add_client_ids ?? [];
+    const remove = req.body?.remove_client_ids ?? [];
+    if (!isUuid(userId)) return res.status(404).json({ error: 'Payroll Lead not found.' });
+    if (![add, remove].every((ids) => Array.isArray(ids) && ids.every(isUuid))) {
+      return res.status(400).json({ error: 'add_client_ids and remove_client_ids must be lists of client ids.' });
+    }
+
+    const lead = await loadStaffUserForAccessChange(userId);
+    if (!lead || lead.role !== 'PAYROLL_LEAD') {
+      return res.status(404).json({ error: 'Payroll Lead not found.' });
+    }
+    if (add.length) {
+      const [ready] = await filterUsersWithCompletedSetup([lead]);
+      if (lead.access_revoked_at || !ready) {
+        return res.status(409).json({
+          error: 'Clients can only be allocated to a Payroll Lead with an active account.'
+        });
+      }
+    }
+
+    let plan;
+    try {
+      plan = planAllocationChange({ current: await listClientIdsForPayrollLead(userId), add, remove });
+    } catch (planErr) {
+      return res.status(400).json({ error: planErr.message });
+    }
+
+    const changed = await fetchAllRowsByIds(
+      (ids) =>
+        supabaseAdmin.from('clients').select('id, client_name').in('id', ids).order('id', { ascending: true }),
+      [...plan.toAdd, ...plan.toRemove]
+    );
+    const nameById = new Map(changed.map((c) => [c.id, c.client_name]));
+    if (plan.toAdd.some((id) => !nameById.has(id))) {
+      return res.status(404).json({ error: 'One or more clients no longer exist. Reload and try again.' });
+    }
+
+    await allocateClientsToPayrollLead(userId, plan.toAdd, req.user?.id ?? null);
+    await removeClientsFromPayrollLead(userId, plan.toRemove);
+
+    if (plan.toAdd.length || plan.toRemove.length) {
+      await logOrgActivityFromReq(req, {
+        action: 'PL_CLIENTS_ALLOCATED',
+        entityType: 'users',
+        entityId: userId,
+        summary: describeAllocationChange(lead.name || lead.email, {
+          added: plan.toAdd.map((id) => nameById.get(id)),
+          removed: plan.toRemove.map((id) => nameById.get(id) ?? id)
+        }),
+        metadata: {
+          target_user_id: userId,
+          target_email: lead.email,
+          added_client_ids: plan.toAdd,
+          removed_client_ids: plan.toRemove
+        }
+      });
+    }
+
+    res.json({ ok: true, added: plan.toAdd.length, removed: plan.toRemove.length });
+  } catch (err) {
     next(err);
   }
 });

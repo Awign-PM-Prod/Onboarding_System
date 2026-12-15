@@ -4,6 +4,8 @@ import multer from 'multer';
 import { supabaseAdmin } from '../supabase.js';
 import { compressKycImageBuffer } from '../utils/kycImageCompress.js';
 import { namesLikelyMatch } from '../utils/nameMatch.js';
+import { planNameUpdate } from '../utils/aadhaarNameSync.js';
+import { logOrgActivity } from '../utils/orgActivityLog.js';
 import {
   KYC_STATUS_NAME_MISMATCH,
   KYC_STATUS_VERIFIED,
@@ -659,6 +661,16 @@ async function notifyPrimaryPmOnFormSubmission({ employee, form = null, isCorrec
       ]
     : [];
 
+  // Drastic difference between the name on record and Aadhaar: the PM must confirm it.
+  const namePlan = planNameUpdate(employee?.name, form);
+  const nameChangeNote =
+    namePlan.action === 'confirm'
+      ? `Name differs from Aadhaar. Name on record: ${employeeName}. Aadhaar name: ${namePlan.name}. Please confirm this is the same person before approving.`
+      : '';
+  const nameChangeHtml = nameChangeNote
+    ? `<p style="border:2px solid #dc2626;background:#fef2f2;border-radius:8px;padding:12px 16px;margin:16px 0;color:#7f1d1d;">${escapeHtml(nameChangeNote)}</p>`
+    : '';
+
   return invokeResendEmail({
     toEmail,
     toName: pmName,
@@ -666,6 +678,7 @@ async function notifyPrimaryPmOnFormSubmission({ employee, form = null, isCorrec
     html: `
       <p>Hi ${safePm},</p>
       <p><strong>${safeEmployee}</strong> has ${actionLabel} their onboarding form for <strong>${safeClient}</strong>.</p>
+      ${nameChangeHtml}
       ${mismatchHtml}
       <p><a href="${safeLink}">Open project to review</a></p>
       <p>- Team Awign</p>
@@ -674,6 +687,7 @@ async function notifyPrimaryPmOnFormSubmission({ employee, form = null, isCorrec
       `Hi ${pmName},`,
       '',
       `${employeeName} has ${actionLabel} their onboarding form for ${clientName}.`,
+      ...(nameChangeNote ? ['', nameChangeNote] : []),
       ...mismatchText,
       '',
       `Open project to review: ${reviewLink}`,
@@ -1380,6 +1394,36 @@ async function resolveOnboardingEmployee(mobile, employeeIdFilter) {
   return (data ?? [])[0] ?? null;
 }
 
+/**
+ * Make the verified Aadhaar name the employee's name. Drastic changes are left
+ * for the PM to confirm during review. Never throws: a failed rename must not
+ * waste a successful verification, and PM approval applies it later.
+ * Returns the employee's name after the update.
+ */
+async function applyAadhaarNameToEmployee(row, aadName) {
+  const plan = planNameUpdate(row.name, { aadhaar_verified: true, aad_name: aadName });
+  if (plan.action !== 'update') return row.name;
+  try {
+    const { error } = await supabaseAdmin.from('employees').update({ name: plan.name }).eq('id', row.id);
+    if (error) throw error;
+  } catch (err) {
+    console.warn('[public/onboarding] Could not update employee name from Aadhaar', {
+      employeeId: row.id,
+      error: err?.message || err,
+    });
+    return row.name;
+  }
+  logOrgActivity({
+    action: 'EMPLOYEE_NAME_UPDATED',
+    entityType: 'employee',
+    entityId: row.id,
+    clientId: row.client_id,
+    summary: `Updated employee name from ${row.name || '(blank)'} to ${plan.name} (as per Aadhaar)`,
+    metadata: { old_name: row.name ?? null, new_name: plan.name, source: 'aadhaar_verification' },
+  });
+  return plan.name;
+}
+
 async function resolveAadhaarNameForEmployee(employeeId) {
   const id = String(employeeId ?? '').trim();
   if (!id) return '';
@@ -1700,11 +1744,12 @@ router.post('/aadhaar/verify-otp', async (req, res, next) => {
       ? providerUid
       : String(formCurrent?.aadhaar_number ?? '').trim() || null;
     const now = new Date().toISOString();
+    const employeeName = await applyAadhaarNameToEmployee(row, aadName);
     const { error: upsertErr } = await supabaseAdmin.from('job_app_form').upsert(
       {
         employee_id: row.id,
         client_id: row.client_id,
-        name: row.name,
+        name: employeeName,
         mobile: row.mobile,
         email: row.email ?? null,
         designation: row.designation ?? null,
@@ -1938,11 +1983,12 @@ router.post('/aadhaar/digilocker/complete', async (req, res, next) => {
         ? existingAadhaar
         : null;
     const now = new Date().toISOString();
+    const employeeName = await applyAadhaarNameToEmployee(row, aadName);
     const { error: upsertErr } = await supabaseAdmin.from('job_app_form').upsert(
       {
         employee_id: row.id,
         client_id: row.client_id,
-        name: row.name,
+        name: employeeName,
         mobile: row.mobile,
         email: row.email ?? null,
         designation: row.designation ?? null,

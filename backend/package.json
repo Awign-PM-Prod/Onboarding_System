@@ -23,7 +23,10 @@
     "smoke:offer-emails": "node scripts/smoke-offer-letter-emails.mjs",
     "smoke:offer-service": "node scripts/smoke-offer-letter-service.mjs",
     "smoke:employee-dump": "node scripts/smoke-employee-dump.mjs",
-    "smoke:kyc-zip": "node scripts/smoke-kyc-zip.mjs"
+    "smoke:pl-allocation": "node scripts/smoke-payroll-lead-allocation.mjs",
+    "smoke:master-report": "node scripts/smoke-master-report.mjs",
+    "smoke:kyc-zip": "node scripts/smoke-kyc-zip.mjs",
+    "smoke:aadhaar-name": "node scripts/smoke-aadhaar-name-sync.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.104.0",

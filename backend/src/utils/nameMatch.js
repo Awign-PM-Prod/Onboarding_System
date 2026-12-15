@@ -11,7 +11,7 @@ const NAME_MATCH_STOP_TOKENS = new Set([
 ]);
 
 /** Common single tokens that alone are too weak for a 1-token subset match. */
-const WEAK_SINGLE_NAME_TOKENS = new Set([
+export const WEAK_SINGLE_NAME_TOKENS = new Set([
   'singh',
   'devi',
   'prasad',

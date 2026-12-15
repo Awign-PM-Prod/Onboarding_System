@@ -5,6 +5,7 @@ import EmployeeFormResponseModal from '../components/EmployeeFormResponseModal';
 import OfferLetterCell from '../components/offerLetter/OfferLetterCell';
 import SearchEmployeeFilterBanner from '../components/SearchEmployeeFilterBanner';
 import { useSearchEmployeeFilter } from '../hooks/useSearchEmployeeFilter';
+import { isViewOnlyForLead } from '../lib/payrollLeadAllocation';
 import {
   employeeStatusBadgeClass,
   resolveEmployeeStatusLabel,
@@ -274,7 +275,7 @@ export default function PayrollClientFinalApprovedEmployeesPage() {
         error={responseModalError}
         form={responseModalForm}
         previousCorrectionRejectedFields={responseModalPreviousRejectedFields}
-        onDecision={handlePayrollDecision}
+        onDecision={isViewOnlyForLead(client) ? undefined : handlePayrollDecision}
         deciding={responseDecisionLoading}
         reviewMode="payroll"
         pmApproverName={responseModalPmApproverName}

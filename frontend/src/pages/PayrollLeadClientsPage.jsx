@@ -11,6 +11,7 @@ import ClientStatusBadge from '../components/ClientStatusBadge';
 import ClientStatusFilter from '../components/ClientStatusFilter';
 import GlobalSearch from '../components/GlobalSearch';
 import { isClientActive, matchesClientStatusFilter } from '../lib/clientStatus';
+import { isViewOnlyForLead } from '../lib/payrollLeadAllocation';
 import {
   kycDownloadErrorMessage,
   kycZipFilename,
@@ -279,6 +280,7 @@ export default function PayrollLeadClientsPage() {
         c.client_name?.toLowerCase().includes(q) ||
         c.contract_code?.toLowerCase().includes(q) ||
         c.program_manager_name?.toLowerCase().includes(q) ||
+        c.payroll_lead_name?.toLowerCase().includes(q) ||
         c.entity?.toLowerCase().includes(q) ||
         c.state?.toLowerCase().includes(q)
       );
@@ -404,6 +406,7 @@ export default function PayrollLeadClientsPage() {
                   <th className="px-3 py-2.5 text-left font-medium">Type</th>
                   <th className="px-3 py-2.5 text-left font-medium">Contract Code</th>
                   <th className="px-3 py-2.5 text-left font-medium">Program Manager</th>
+                  <th className="px-3 py-2.5 text-left font-medium">Payroll Lead</th>
                   <SortableColumnHeader
                     label="Contract Period"
                     active={sortKey === 'contract_period'}
@@ -477,6 +480,10 @@ export default function PayrollLeadClientsPage() {
                       {c.contract_code || '—'}
                     </td>
                     <td className="px-3 py-3 text-slate-700">{c.program_manager_name || '—'}</td>
+                    <td className="px-3 py-3 text-slate-700">
+                      {c.payroll_lead_name || <span className="text-amber-700">Unallocated</span>}
+                      {isViewOnlyForLead(c) && <p className="mt-0.5 text-xs text-slate-500">View only for you</p>}
+                    </td>
                     <td className="px-3 py-3 whitespace-nowrap text-slate-500">
                       {formatContractPeriod(
                         c.contract_start_date,

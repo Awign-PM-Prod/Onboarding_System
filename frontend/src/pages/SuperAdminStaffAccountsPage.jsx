@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { api } from '../lib/api';
+import AllocateClientsModal from '../components/AllocateClientsModal';
 import ModalOverlay from '../components/ModalOverlay';
 import { ACTION_BTN_PRIMARY } from '../lib/actionButtonStyles';
+import { clientCountForLead, clientsWithoutActiveLead } from '../lib/payrollLeadAllocation';
 
 function roleLabel(role) {
   if (role === 'PROGRAM_MANAGER') return 'Program Manager';
@@ -90,6 +92,11 @@ export default function SuperAdminStaffAccountsPage() {
   const [accessSaving, setAccessSaving] = useState(false);
   const [accessError, setAccessError] = useState('');
 
+  // null until loaded; a failure here must not hide the staff list.
+  const [allocationClients, setAllocationClients] = useState(null);
+  const [allocationError, setAllocationError] = useState('');
+  const [allocateLead, setAllocateLead] = useState(null);
+
   const [resendingId, setResendingId] = useState(null);
   const [resendError, setResendError] = useState('');
 
@@ -97,9 +104,21 @@ export default function SuperAdminStaffAccountsPage() {
   const [rejecting, setRejecting] = useState(false);
   const [rejectError, setRejectError] = useState('');
 
+  const loadAllocations = async () => {
+    setAllocationError('');
+    try {
+      const data = await api.listPayrollLeadAllocations();
+      setAllocationClients(Array.isArray(data?.clients) ? data.clients : []);
+    } catch (err) {
+      setAllocationError(err.message || 'Could not load client allocations.');
+      setAllocationClients(null);
+    }
+  };
+
   const load = async () => {
     setLoading(true);
     setError('');
+    loadAllocations();
     try {
       const [staff, requests] = await Promise.all([
         api.listSuperAdminStaffUsers(),
@@ -147,6 +166,27 @@ export default function SuperAdminStaffAccountsPage() {
       return hay.includes(q);
     });
   }, [users, search]);
+
+  const unallocatedClients = useMemo(
+    () => clientsWithoutActiveLead(allocationClients ?? []),
+    [allocationClients]
+  );
+
+  const openAllocate = (user) => {
+    setAllocateLead(user);
+    setSuccess('');
+  };
+
+  const handleAllocationSaved = async (result) => {
+    const parts = [];
+    if (result?.added) parts.push(`${result.added} added`);
+    if (result?.removed) parts.push(`${result.removed} removed`);
+    setSuccess(
+      `Clients updated for ${allocateLead.name || allocateLead.email}${parts.length ? ` (${parts.join(', ')})` : ''}.`
+    );
+    setAllocateLead(null);
+    await loadAllocations();
+  };
 
   const handleResendInvite = async (user) => {
     setResendingId(user.id);
@@ -294,8 +334,8 @@ export default function SuperAdminStaffAccountsPage() {
         <div className="min-w-0 flex-1">
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Staff Accounts</h1>
           <p className="mt-1 text-sm text-slate-500">
-            Invite Program Managers and Payroll Leads by email, see who invited them, fulfill password
-            reset requests, and revoke portal access.
+            Invite Program Managers and Payroll Leads by email, allocate clients to Payroll Leads, fulfill
+            password reset requests, and revoke portal access.
           </p>
         </div>
         <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto">
@@ -347,6 +387,30 @@ export default function SuperAdminStaffAccountsPage() {
       {resendError && !loading && (
         <div className="mb-4 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">
           {resendError}
+        </div>
+      )}
+
+      {allocationError && !loading && (
+        <div className="mb-4 flex items-center justify-between rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">
+          <span>Client allocations could not be loaded: {allocationError}</span>
+          <button type="button" onClick={loadAllocations} className="text-sm underline">
+            Retry
+          </button>
+        </div>
+      )}
+
+      {!loading && !error && unallocatedClients.length > 0 && (
+        <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
+          <p className="font-semibold">
+            {unallocatedClients.length} active client{unallocatedClients.length !== 1 ? 's have' : ' has'} no
+            active Payroll Lead
+          </p>
+          <p className="mt-0.5 text-amber-800">
+            Only a Super Admin can approve their requests. Use “Allocate clients” on a Payroll Lead below.
+          </p>
+          <p className="mt-2 max-h-24 overflow-y-auto text-amber-900">
+            {unallocatedClients.map((c) => c.client_name).join(', ')}
+          </p>
         </div>
       )}
 
@@ -435,6 +499,7 @@ export default function SuperAdminStaffAccountsPage() {
                   <th className="px-4 py-2.5 text-left font-medium">Name</th>
                   <th className="px-4 py-2.5 text-left font-medium">Email</th>
                   <th className="px-4 py-2.5 text-left font-medium">Role</th>
+                  <th className="px-4 py-2.5 text-left font-medium">Clients</th>
                   <th className="px-4 py-2.5 text-left font-medium">Invited by</th>
                   <th className="px-4 py-2.5 text-left font-medium">Status</th>
                   <th className="px-4 py-2.5 text-right font-medium">Actions</th>
@@ -449,6 +514,13 @@ export default function SuperAdminStaffAccountsPage() {
                     <td className="px-4 py-3 font-medium text-slate-900">{user.name}</td>
                     <td className="px-4 py-3 text-slate-700">{user.email}</td>
                     <td className="px-4 py-3 text-slate-700">{roleLabel(user.role)}</td>
+                    <td className="px-4 py-3 tabular-nums text-slate-700">
+                      {user.role === 'PAYROLL_LEAD' && allocationClients ? (
+                        clientCountForLead(allocationClients, user.id)
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </td>
                     <td className="px-4 py-3 text-slate-700">
                       {user.invited_by ? (
                         <div>
@@ -474,6 +546,15 @@ export default function SuperAdminStaffAccountsPage() {
                     </td>
                     <td className="px-4 py-3 text-right">
                       <div className="flex justify-end gap-2">
+                        {user.role === 'PAYROLL_LEAD' && user.status === 'ACTIVE' && allocationClients && (
+                          <button
+                            type="button"
+                            onClick={() => openAllocate(user)}
+                            className="whitespace-nowrap rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-800 hover:bg-indigo-100"
+                          >
+                            Allocate clients
+                          </button>
+                        )}
                         {user.status === 'ACTIVE' && (
                           <button
                             type="button"
@@ -518,6 +599,15 @@ export default function SuperAdminStaffAccountsPage() {
             </table>
           </div>
         </div>
+      )}
+
+      {allocateLead && allocationClients && (
+        <AllocateClientsModal
+          lead={allocateLead}
+          clients={allocationClients}
+          onClose={() => setAllocateLead(null)}
+          onSaved={handleAllocationSaved}
+        />
       )}
 
       {resetUser && (

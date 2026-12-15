@@ -508,6 +508,46 @@ function KycMismatchPanel({ form, docs, confirmed, onToggleConfirm, canConfirm, 
   );
 }
 
+/** Drastic difference between the name on record and the verified Aadhaar name. */
+function NameChangePanel({ change, confirmed, onToggleConfirm, canConfirm, onViewAadhaar }) {
+  return (
+    <section className="mb-5 rounded-xl border-2 border-rose-400 bg-rose-50 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-semibold text-slate-900">Name differs from Aadhaar</h3>
+        {onViewAadhaar && (
+          <button
+            type="button"
+            onClick={onViewAadhaar}
+            className="text-sm font-medium text-indigo-700 underline underline-offset-2 hover:text-indigo-900"
+          >
+            View Aadhaar card
+          </button>
+        )}
+      </div>
+      <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm">
+        <dt className="text-slate-600">Name on record</dt>
+        <dd className="min-w-0 break-words font-medium text-slate-900">{change.current_name || '-'}</dd>
+        <dt className="text-slate-600">Aadhaar name</dt>
+        <dd className="min-w-0 break-words font-medium text-slate-900">{change.aadhaar_name}</dd>
+      </dl>
+      <p className="mt-2 text-xs text-slate-700">
+        Approving changes the employee&apos;s name to the Aadhaar name. If this is a different person, reject the application.
+      </p>
+      {canConfirm && (
+        <label className="mt-3 flex items-start gap-2 text-sm font-medium text-slate-900">
+          <input
+            type="checkbox"
+            checked={confirmed}
+            onChange={onToggleConfirm}
+            className="mt-0.5 h-4 w-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+          />
+          <span>I confirm this is the same person. Update the name.</span>
+        </label>
+      )}
+    </section>
+  );
+}
+
 export default function EmployeeFormResponseModal({
   open,
   onClose,
@@ -523,6 +563,8 @@ export default function EmployeeFormResponseModal({
   dualApprove = false
 }) {
   const isPayrollMode = reviewMode === 'payroll';
+  // No decision handler: a Payroll Lead viewing a client that is not allocated to them.
+  const isViewOnly = isPayrollMode && !onDecision;
   const alreadyPayrollApproved =
     isPayrollMode && String(form?.payroll_review_status ?? '').trim() === 'PAYROLL_APPROVED';
   const alreadyPmApproved =
@@ -536,6 +578,7 @@ export default function EmployeeFormResponseModal({
   const [rejectConfirmError, setRejectConfirmError] = useState('');
   const [activeDocumentTabId, setActiveDocumentTabId] = useState('');
   const [kycConfirmed, setKycConfirmed] = useState({});
+  const [nameChangeConfirmed, setNameChangeConfirmed] = useState(false);
 
   useEffect(() => {
     if (open) {
@@ -549,6 +592,7 @@ export default function EmployeeFormResponseModal({
       setDecisionReason('');
       setDecisionError('');
       setKycConfirmed({});
+      setNameChangeConfirmed(false);
       setRejectConfirmOpen(false);
       setRejectReason('');
       setRejectConfirmError('');
@@ -623,6 +667,12 @@ export default function EmployeeFormResponseModal({
   const kycUnverifiedDocs = kycMismatchDocs.filter((doc) => kycDocStatus(form, doc) === 'NAME_MISMATCH');
   const kycConfirmPending =
     !isPayrollMode && kycUnverifiedDocs.some((doc) => !kycConfirmed[doc]);
+  const nameChange = form?.name_change_pending ?? null;
+  const nameConfirmPending = !isPayrollMode && Boolean(nameChange) && !nameChangeConfirmed;
+  const toggleNameChangeConfirmed = () => {
+    setNameChangeConfirmed((prev) => !prev);
+    setDecisionError('');
+  };
   const toggleKycConfirmed = (doc) => {
     setKycConfirmed((prev) => ({ ...prev, [doc]: !prev[doc] }));
     setDecisionError('');
@@ -665,6 +715,10 @@ export default function EmployeeFormResponseModal({
       setDecisionError('Verify the highlighted PAN / bank details and tick the confirmation before approving.');
       return false;
     }
+    if (decisionStatus === 'APPROVED' && nameConfirmPending) {
+      setDecisionError('Compare the two names and tick the confirmation before approving.');
+      return false;
+    }
     const completeFieldMarks = Object.fromEntries(
       reviewableKeys.map((key) => [key, fieldMarks[key] === 'incorrect' ? 'incorrect' : 'correct'])
     );
@@ -674,7 +728,8 @@ export default function EmployeeFormResponseModal({
       decision_reason: reason || null,
       rejected_fields: decisionStatus === 'CORRECTION_REQUESTED' ? incorrectFieldKeys : [],
       field_marks: completeFieldMarks,
-      kyc_mismatch_confirmed: decisionStatus === 'APPROVED' ? kycUnverifiedDocs.filter((d) => kycConfirmed[d]) : []
+      kyc_mismatch_confirmed: decisionStatus === 'APPROVED' ? kycUnverifiedDocs.filter((d) => kycConfirmed[d]) : [],
+      name_change_confirmed: decisionStatus === 'APPROVED' && Boolean(nameChange) && nameChangeConfirmed
     });
     return true;
   };
@@ -734,7 +789,7 @@ export default function EmployeeFormResponseModal({
                 Approve completes both Program Manager and Payroll Lead review.
               </p>
             )}
-            {alreadyApprovedForCorrection && (
+            {alreadyApprovedForCorrection && !isViewOnly && (
               <p className="mt-0.5 text-xs text-emerald-700">
                 Already approved — review remains available. Mark incorrect fields to send for correction.
               </p>
@@ -778,6 +833,19 @@ export default function EmployeeFormResponseModal({
           {!loading && !error && form && keys.length === 0 && (
             <p className="text-sm text-slate-600">No saved field data on this application.</p>
           )}
+          {!loading && !error && form && nameChange && (
+            <NameChangePanel
+              change={nameChange}
+              confirmed={nameChangeConfirmed}
+              onToggleConfirm={toggleNameChangeConfirmed}
+              canConfirm={!isPayrollMode && canReject && !alreadyApprovedForCorrection}
+              onViewAadhaar={
+                documentTabs.some((t) => t.fieldKey === 'kyc_aadhar_front_url')
+                  ? () => viewDocumentField('kyc_aadhar_front_url')
+                  : null
+              }
+            />
+          )}
           {!loading && !error && form && kycMismatchDocs.length > 0 && (
             <KycMismatchPanel
               form={form}
@@ -818,7 +886,7 @@ export default function EmployeeFormResponseModal({
                                   </div>
                                 )}
                               </div>
-                              {provided && markable && (
+                              {provided && markable && !isViewOnly && (
                                 <FieldIncorrectToggle
                                   fieldLabel={label}
                                   mark={fieldMarks[key]}
@@ -858,6 +926,7 @@ export default function EmployeeFormResponseModal({
                 </div>
                 <div className="space-y-3 p-4">
                   {activeDocumentTab &&
+                    !isViewOnly &&
                     PM_MARKABLE_FIELDS.has(activeDocumentTab.fieldKey) &&
                     hasProvidedValue(activeDocumentTab.fieldKey, form?.[activeDocumentTab.fieldKey]) && (
                       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2">
@@ -958,11 +1027,14 @@ export default function EmployeeFormResponseModal({
                   Confirm the unverified KYC details above to approve.
                 </p>
               )}
+              {canApprove && nameConfirmPending && (
+                <p className="text-sm font-medium text-rose-700">Confirm the name change above to approve.</p>
+              )}
               {canApprove && (
                 <button
                   type="button"
                   onClick={() => submitDecision('APPROVED')}
-                  disabled={deciding || kycConfirmPending}
+                  disabled={deciding || kycConfirmPending || nameConfirmPending}
                   className="rounded-lg bg-emerald-700 px-6 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
                 >
                   {deciding ? 'Submitting...' : dualApprove && !isPayrollMode ? 'Approve (PM + PL)' : 'Approve'}

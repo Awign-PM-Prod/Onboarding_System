@@ -39,6 +39,8 @@ import {
   exportFilename
 } from '../utils/attendanceExport.js';
 import { canAccessClientAsLead, loadUserRole } from '../utils/roleAccess.js';
+import { canReviewClientAsLead, listAttendanceLeadRecipients } from '../utils/clientPayrollLeads.js';
+import { NOT_ALLOCATED_ERROR } from '../utils/payrollLeadAllocationCore.js';
 import {
   isProgramManagerForClient,
   listProgramManagerIdsForClient
@@ -73,9 +75,12 @@ async function resolveClientAccess(req, clientId) {
     return { ok: false, status: 403, error: 'Not authorized for this client' };
   }
 
+  // Any Payroll Lead can open the sheet; only allocated ones (and Super Admin) can lock / unlock it.
+  const canReview = isPl && (await canReviewClientAsLead(user, clientId));
+
   req.user.role = user.role;
   req.user.profile = user;
-  return { ok: true, client, user, isPm, isPl };
+  return { ok: true, client, user, isPm, isPl, canReview };
 }
 
 function formatMarkLabel(code) {
@@ -522,8 +527,8 @@ function buildCapabilities(sheet, access, grantUserIds = []) {
   const canEdit = canUserEditSheet(sheet, access, grantUserIds);
   return {
     can_edit: canEdit,
-    can_lock: access.isPl && !locked,
-    can_unlock: access.isPl && fullyLocked,
+    can_lock: access.canReview && !locked,
+    can_unlock: access.canReview && fullyLocked,
     can_request_edit: access.isPm && locked && !canEdit
   };
 }
@@ -589,7 +594,7 @@ router.get('/', async (req, res, next) => {
         eligible_pms: eligiblePms,
         grant_user_ids: [],
         can_edit: true,
-        can_lock: access.isPl,
+        can_lock: access.canReview,
         can_unlock: false,
         can_request_edit: false
       });
@@ -1975,13 +1980,8 @@ router.post('/:sheetId/submit', async (req, res, next) => {
 
     // Email PL when submit/resubmit after prior lock (PM actor)
     if (sheet.ever_locked && access.isPm) {
-      const { data: pl } = await supabaseAdmin
-        .from('users')
-        .select('id, name, email')
-        .eq('id', access.client.created_by)
-        .maybeSingle();
-      if (pl?.email) {
-        const link = attendanceLink(clientId, 'PAYROLL_LEAD');
+      for (const pl of await listAttendanceLeadRecipients(access.client)) {
+        const link = attendanceLink(clientId, pl.role || 'PAYROLL_LEAD');
         await invokeAttendanceEmail({
           toEmail: pl.email,
           toName: pl.name,
@@ -2082,6 +2082,7 @@ router.post('/:sheetId/lock', async (req, res, next) => {
     const access = await resolveClientAccess(req, clientId);
     if (!access.ok) return res.status(access.status).json({ error: access.error });
     if (!access.isPl) return res.status(403).json({ error: 'Only Payroll Lead can lock attendance.' });
+    if (!access.canReview) return res.status(403).json({ error: NOT_ALLOCATED_ERROR });
 
     const { data: sheet, error } = await supabaseAdmin
       .from('attendance_sheets')
@@ -2173,13 +2174,8 @@ router.post('/:sheetId/request-edit', async (req, res, next) => {
       message: 'PM requested edit access'
     });
 
-    const { data: pl } = await supabaseAdmin
-      .from('users')
-      .select('id, name, email')
-      .eq('id', access.client.created_by)
-      .maybeSingle();
-    if (pl?.email) {
-      const link = attendanceLink(clientId, 'PAYROLL_LEAD');
+    for (const pl of await listAttendanceLeadRecipients(access.client)) {
+      const link = attendanceLink(clientId, pl.role || 'PAYROLL_LEAD');
       await invokeAttendanceEmail({
         toEmail: pl.email,
         toName: pl.name,
@@ -2202,6 +2198,7 @@ router.post('/:sheetId/unlock', async (req, res, next) => {
     const access = await resolveClientAccess(req, clientId);
     if (!access.ok) return res.status(access.status).json({ error: access.error });
     if (!access.isPl) return res.status(403).json({ error: 'Only Payroll Lead can unlock attendance.' });
+    if (!access.canReview) return res.status(403).json({ error: NOT_ALLOCATED_ERROR });
 
     const rawScope = String(req.body?.scope ?? '').trim().toUpperCase();
     const scopeMap = {

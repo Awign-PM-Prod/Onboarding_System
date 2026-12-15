@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../lib/api';
-import { useAuth } from '../context/AuthContext';
 import { useWorkspacePaths } from '../context/WorkspaceBasePath';
 import DashboardStatCard, { DASHBOARD_STAT_GRID_CLASS, DASHBOARD_STAT_ICONS } from '../components/DashboardStatCard';
 import SuperAdminDateRangeFilters, { FilterSelect } from '../components/SuperAdminDateRangeFilters';
@@ -13,7 +12,6 @@ const STAT_ICONS = DASHBOARD_STAT_ICONS;
 
 export default function PayrollLeadDashboardHome() {
   const paths = useWorkspacePaths();
-  const { user } = useAuth();
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [stats, setStats] = useState({ totals: null, clients: [] });
@@ -46,9 +44,7 @@ export default function PayrollLeadDashboardHome() {
       .then((rows) => {
         if (!active) return;
         const list = Array.isArray(rows) ? rows : [];
-        const mine = user?.id
-          ? list.filter((c) => c.created_by === user.id)
-          : list;
+        const mine = list.filter((c) => c.can_act_as_lead);
         setClientOptions(
           mine.map((c) => ({
             id: c.id,
@@ -63,7 +59,7 @@ export default function PayrollLeadDashboardHome() {
     return () => {
       active = false;
     };
-  }, [user?.id]);
+  }, []);
 
   useEffect(() => {
     if (clientId && clientOptions.length > 0 && !clientOptions.some((c) => c.id === clientId)) {
@@ -119,7 +115,7 @@ export default function PayrollLeadDashboardHome() {
       <div className="mb-6">
         <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Payroll Lead Dashboard</h1>
         <p className="mt-1 text-sm text-slate-500">
-          Role analytics for payroll decisions, onboarded headcount, and active vs dropout across clients you created.
+          Role analytics for payroll decisions, onboarded headcount, and active vs dropout across clients allocated to you.
         </p>
         <GlobalSearch className="mt-4" />
       </div>

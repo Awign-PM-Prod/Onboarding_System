@@ -694,7 +694,7 @@ export const api = {
     request(`/api/super-admin/clients/${encodeURIComponent(clientId)}/employees`),
   downloadSuperAdminMasterReport: (clientId) => {
     const q = clientId ? `?client_id=${encodeURIComponent(clientId)}` : '';
-    return fileRequest(`/api/super-admin/master-report${q}`);
+    return fileRequest(`/api/super-admin/master-report${q}`, {}, EMPLOYEE_DUMP_TIMEOUT_MS);
   },
   getEmployeeDumpCount: ({ clientId, status } = {}) => {
     const q = new URLSearchParams({ format: 'count', status: status || '' });
@@ -884,6 +884,12 @@ export const api = {
       body: JSON.stringify(body || {})
     }),
   listSuperAdminStaffUsers: () => request('/api/super-admin/staff-users'),
+  listPayrollLeadAllocations: () => request('/api/super-admin/payroll-lead-allocations'),
+  updatePayrollLeadClients: (userId, { add, remove }) =>
+    request(`/api/super-admin/payroll-leads/${encodeURIComponent(userId)}/clients`, {
+      method: 'POST',
+      body: JSON.stringify({ add_client_ids: add, remove_client_ids: remove })
+    }),
   resetSuperAdminStaffPassword: (userId, body) =>
     request(`/api/super-admin/users/${encodeURIComponent(userId)}/password`, {
       method: 'POST',

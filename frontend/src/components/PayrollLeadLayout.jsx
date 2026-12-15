@@ -16,6 +16,7 @@ import TwoPaneSidebar, {
 } from './TwoPaneSidebar';
 import SalaryChangeNotice from './SalaryChangeNotice';
 import { usePendingSalaryChanges } from '../hooks/usePendingSalaryChanges';
+import { isViewOnlyForLead } from '../lib/payrollLeadAllocation';
 
 function IconMenu({ className }) {
   return (
@@ -341,11 +342,22 @@ function PayrollLeadLayoutInner() {
         </header>
 
         <div ref={mainScrollRef} className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-y-contain">
+          {isViewOnlyForLead(activeClient) && (
+            <div
+              role="status"
+              className="mx-4 mt-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-2.5 text-sm text-amber-950 sm:mx-6"
+            >
+              {activeClient.payroll_lead_name
+                ? `This client is allocated to ${activeClient.payroll_lead_name}. `
+                : 'This client has no Payroll Lead yet. '}
+              You can view it, but you cannot approve or reject its requests or lock its attendance.
+            </div>
+          )}
           <Outlet />
         </div>
       </div>
 
-      {clientId && !isSalaryChangesPage && pendingSalary.showNotice ? (
+      {activeClient?.can_act_as_lead && !isSalaryChangesPage && pendingSalary.showNotice ? (
         <SalaryChangeNotice
           count={pendingSalary.count}
           onOpen={() => navigate(paths.client(clientId, 'salary-changes'))}

@@ -234,7 +234,7 @@ export function buildEmployeeDumpRow({ employee, client, form, assignment }) {
  * long or zero-led digit strings stay text (no 1.23E+11, no lost leading zeros),
  * typed text cannot run as a formula, and special characters are quoted.
  */
-function csvCell(value) {
+export function excelSafeCsvCell(value) {
   let s = str(value);
   if (/^(\d{12,}|0\d+)$/.test(s)) s = `="${s}"`;
   else if (/^[=+\-@]/.test(s)) s = `'${s}`;
@@ -243,9 +243,9 @@ function csvCell(value) {
 }
 
 export function buildEmployeeDumpCsv(rows) {
-  const lines = [EMPLOYEE_DUMP_HEADERS.map(csvCell).join(',')];
+  const lines = [EMPLOYEE_DUMP_HEADERS.map(excelSafeCsvCell).join(',')];
   for (const row of rows || []) {
-    lines.push(EMPLOYEE_DUMP_HEADERS.map((h) => csvCell(row?.[h])).join(','));
+    lines.push(EMPLOYEE_DUMP_HEADERS.map((h) => excelSafeCsvCell(row?.[h])).join(','));
   }
   return `﻿${lines.join('\r\n')}\r\n`;
 }

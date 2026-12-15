@@ -44,6 +44,12 @@ import {
   syncClientProgramManagers
 } from '../utils/clientProgramManagers.js';
 import { getPendingInviteUserIdSet } from '../utils/staffInvite.js';
+import {
+  allocateClientsToPayrollLead,
+  fetchPayrollLeadsByClientIds,
+  listClientIdsForPayrollLead
+} from '../utils/clientPayrollLeads.js';
+import { canActAsLead, payrollLeadNames } from '../utils/payrollLeadAllocationCore.js';
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -339,12 +345,12 @@ function buildClientCorePayload(body, { includeCreatedBy = false, createdBy, pro
   return payload;
 }
 
-async function createClientRecord(body, createdBy) {
+async function createClientRecord(body, creator) {
   const pmIds = parseProgramManagerIds(body);
   const approverPmId = parseApproverPmId(body);
   const insertPayload = buildClientCorePayload(body, {
     includeCreatedBy: true,
-    createdBy,
+    createdBy: creator.id,
     programManagerIds: pmIds,
     approverPmId
   });
@@ -358,6 +364,10 @@ async function createClientRecord(body, createdBy) {
 
   try {
     await syncClientProgramManagers(created.id, pmIds);
+    // A Payroll Lead's new client is theirs; a Super Admin's stays unallocated until they pick a lead.
+    if (creator.role === 'PAYROLL_LEAD') {
+      await allocateClientsToPayrollLead(creator.id, [created.id], creator.id);
+    }
   } catch (pmSyncErr) {
     await supabaseAdmin.from('clients').delete().eq('id', created.id);
     throw pmSyncErr;
@@ -520,10 +530,16 @@ router.get('/', async (req, res, next) => {
       ids.map((id) => fetchClientPolicyBundle(id))
     );
     const policyByClient = new Map(ids.map((id, i) => [id, policyBundles[i]]));
-    const managersByClient = await fetchProgramManagersByClientIds(ids);
+    const [managersByClient, leadsByClient] = await Promise.all([
+      fetchProgramManagersByClientIds(ids),
+      fetchPayrollLeadsByClientIds(ids)
+    ]);
 
     res.json(clients.map(c => ({
       ...attachProgramManagersToClient(c, managersByClient.get(c.id) ?? []),
+      payroll_leads: leadsByClient.get(c.id),
+      payroll_lead_name: payrollLeadNames(leadsByClient.get(c.id)),
+      can_act_as_lead: canActAsLead(user, leadsByClient.get(c.id).map((l) => l.id)),
       approver_pm_id: c.approver_pm_id ?? null,
       approver_pm: c.approver_pm ?? null,
       approver_pm_name: c.approver_pm?.name ?? null,
@@ -566,16 +582,16 @@ router.get('/dashboard-stats', async (req, res, next) => {
       .from('clients')
       .select('id, client_name, contract_code')
       .order('client_name', { ascending: true });
-    if (user.role === 'PAYROLL_LEAD') {
-      clientsQuery = clientsQuery.eq('created_by', req.user.id);
-    }
     if (filterClientId) {
       clientsQuery = clientsQuery.eq('id', filterClientId);
     }
     const { data: clients, error: cErr } = await clientsQuery;
     if (cErr) throw cErr;
 
-    const clientRows = clients ?? [];
+    // Payroll Leads see numbers for the clients allocated to them.
+    const allocatedIds =
+      user.role === 'PAYROLL_LEAD' ? new Set(await listClientIdsForPayrollLead(user.id)) : null;
+    const clientRows = (clients ?? []).filter((c) => !allocatedIds || allocatedIds.has(c.id));
     if (clientRows.length === 0) {
       return res.json({ totals: emptyDashboardCounts(), clients: [] });
     }
@@ -683,7 +699,7 @@ router.post('/', async (req, res, next) => {
         program_manager_id: pmIds[0],
         approver_pm_id: approverCheck.id
       },
-      req.user.id
+      user
     );
     await logOrgActivityFromReq(req, {
       action: 'CLIENT_CREATED',
@@ -809,7 +825,7 @@ router.post('/import', upload.single('file'), async (req, res, next) => {
           skipped += 1;
           continue;
         }
-        const full = await createClientRecord(body, req.user.id);
+        const full = await createClientRecord(body, user);
         created += 1;
         createdClients.push({
           id: full.id,
