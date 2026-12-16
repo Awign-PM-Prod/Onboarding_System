@@ -139,6 +139,15 @@ export default function PayrollClientFinalApprovedEmployeesPage() {
     }
   };
 
+  const handleSaveAadhaarNumber = async (aadhaarNumber) => {
+    const data = await api.setEmployeeAadhaarNumber({
+      clientId: id,
+      employeeId: responseModalEmployee.id,
+      aadhaarNumber
+    });
+    setResponseModalForm((prev) => (prev ? { ...prev, aadhaar_number: data.aadhaar_number } : prev));
+  };
+
   const handlePayrollDecision = async (decisionPayload) => {
     if (!responseModalEmployee) return;
     setResponseModalError('');
@@ -277,6 +286,7 @@ export default function PayrollClientFinalApprovedEmployeesPage() {
         previousCorrectionRejectedFields={responseModalPreviousRejectedFields}
         onDecision={isViewOnlyForLead(client) ? undefined : handlePayrollDecision}
         deciding={responseDecisionLoading}
+        onSaveAadhaarNumber={handleSaveAadhaarNumber}
         reviewMode="payroll"
         pmApproverName={responseModalPmApproverName}
       />

@@ -95,6 +95,7 @@ const INTERNAL_REVIEW_FIELDS = [
   'kyc_bank_ocr_source_url',
   'kyc_bank_pm_verified_by',
   'kyc_bank_pm_verified_at',
+  'aad_last4',
 ];
 
 export function stripInternalKycReviewFields(form) {

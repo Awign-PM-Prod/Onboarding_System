@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { checkAadhaarNumber, hasAadhaarNumber, last4FromProviderUid } from '../utils/aadhaarNumber.js';
 import { Router } from 'express';
 import multer from 'multer';
 import { supabaseAdmin } from '../supabase.js';
@@ -1350,16 +1351,16 @@ function extractNeokredAadhaarPayload(edgeResult) {
     profile.profile_photo,
     profile.Pht
   );
-  const uid = String(
+  const rawUid =
     profile.aadhaar_number ??
-      profile.aadhaarNumber ??
-      profile.uid ??
-      profile.maskedAdharNumber ??
-      profile.maskedAadhaarNumber ??
-      profile.maskedNumber ??
-      profile.masked_aadhaar ??
-      ''
-  ).replace(/\D/g, '');
+    profile.aadhaarNumber ??
+    profile.uid ??
+    profile.maskedAdharNumber ??
+    profile.maskedAadhaarNumber ??
+    profile.maskedNumber ??
+    profile.masked_aadhaar ??
+    '';
+  const uid = String(rawUid).replace(/\D/g, '');
 
   return {
     name,
@@ -1372,6 +1373,7 @@ function extractNeokredAadhaarPayload(edgeResult) {
     address: builtAddress || fullAddress,
     photo: photoDataUrlFromBase64(photo),
     uid,
+    uidLast4: last4FromProviderUid(rawUid),
   };
 }
 
@@ -1754,6 +1756,7 @@ router.post('/aadhaar/verify-otp', async (req, res, next) => {
         email: row.email ?? null,
         designation: row.designation ?? null,
         aadhaar_number: persistedAadhaarNumber,
+        aad_last4: mapped.uidLast4,
         aad_profile_photo: aadProfilePhoto,
         aad_name: aadName || null,
         aad_care_of: aadCareOf || null,
@@ -1976,10 +1979,11 @@ router.post('/aadhaar/digilocker/complete', async (req, res, next) => {
 
     const providerUid = String(mapped.uid ?? '').replace(/\D/g, '');
     const existingAadhaar = String(formCurrent?.aadhaar_number ?? '').replace(/\D/g, '');
-    // Digilocker returns masked Aadhaar (e.g. last 4). Never persist partial digits as aadhaar_number.
+    // Digilocker returns masked Aadhaar (e.g. last 4). Never persist partial digits as aadhaar_number;
+    // the employee types the full number in the KYC step. Keep an earlier one only if it still matches.
     const persistedAadhaarNumber = TWELVE_DIGIT_REGEX.test(providerUid)
       ? providerUid
-      : TWELVE_DIGIT_REGEX.test(existingAadhaar)
+      : TWELVE_DIGIT_REGEX.test(existingAadhaar) && existingAadhaar.endsWith(mapped.uidLast4 ?? '')
         ? existingAadhaar
         : null;
     const now = new Date().toISOString();
@@ -1993,6 +1997,7 @@ router.post('/aadhaar/digilocker/complete', async (req, res, next) => {
         email: row.email ?? null,
         designation: row.designation ?? null,
         aadhaar_number: persistedAadhaarNumber,
+        aad_last4: mapped.uidLast4,
         aad_profile_photo: aadProfilePhoto,
         aad_name: aadName || null,
         aad_care_of: aadCareOf || null,
@@ -3014,6 +3019,7 @@ router.post('/kyc-document-validate', (req, res, next) => {
       .eq('employee_id', emp.id)
       .maybeSingle();
     if (formErr) throw formErr;
+    const typedAadhaar = checkAadhaarNumber(req.body?.aadhaar_number);
     const normalizedPan = String(form?.kyc_pan_number ?? '').replace(/\s/g, '').toUpperCase();
     if (kind === 'pan_card' && !PAN_NUMBER_REGEX.test(normalizedPan)) {
       return res.json({
@@ -3047,7 +3053,9 @@ router.post('/kyc-document-validate', (req, res, next) => {
         kind,
         mimeType: req.file.mimetype,
         imageBase64: req.file.buffer.toString('base64'),
-        expectedAadhaarNumber: String(form?.aadhaar_number ?? '').replace(/\D/g, ''),
+        expectedAadhaarNumber: typedAadhaar.ok
+          ? typedAadhaar.number
+          : String(form?.aadhaar_number ?? '').replace(/\D/g, ''),
         expectedPanNumber: normalizedPan,
         expectedUanNumber: expectedUan,
       });
@@ -3667,6 +3675,11 @@ router.patch('/job-app-form', async (req, res, next) => {
     const now = new Date().toISOString();
 
     if (patchStep === 'bank_photo') {
+      if (!hasAadhaarNumber(formCurrent)) {
+        return res.status(400).json({
+          error: 'Your 12-digit Aadhaar number is missing. Go back to the KYC step, enter it and submit again.',
+        });
+      }
       const passportUrl = String(body.bp_passport_photo_url ?? '').trim();
       if (!passportUrl) {
         return res.status(400).json({ error: 'Passport size photo is required.' });
@@ -3835,6 +3848,15 @@ router.patch('/job-app-form', async (req, res, next) => {
         bankBranchConfirmedRaw === 'yes' ||
         bankBranchConfirmedRaw === 'YES';
 
+      // During a correction a number already on the form stays as it is (PM / PL may have corrected it).
+      let aadhaarNumber = String(formCurrent.aadhaar_number ?? '').trim();
+      const aadhaarIn = String(body.aadhaar_number ?? '').trim();
+      if (!hasAadhaarNumber(formCurrent) || (aadhaarIn && !correctionMode)) {
+        const aadhaarCheck = checkAadhaarNumber(aadhaarIn, formCurrent.aad_last4);
+        if (!aadhaarCheck.ok) return res.status(400).json({ error: aadhaarCheck.error });
+        aadhaarNumber = aadhaarCheck.number;
+      }
+
       if (!front) {
         return res.status(400).json({ error: 'Aadhaar front image is required.' });
       }
@@ -3914,6 +3936,7 @@ router.patch('/job-app-form', async (req, res, next) => {
         .from('job_app_form')
         .update({
           ...kycUpdate,
+          aadhaar_number: aadhaarNumber,
           updated_at: now,
         })
         .eq('employee_id', emp.id)

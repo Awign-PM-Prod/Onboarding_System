@@ -949,6 +949,15 @@ export default function PmClientDetail() {
     }
   };
 
+  const handleSaveAadhaarNumber = async (aadhaarNumber) => {
+    const data = await api.setEmployeeAadhaarNumber({
+      clientId: id,
+      employeeId: responseModalEmployee.id,
+      aadhaarNumber
+    });
+    setResponseModalForm((prev) => (prev ? { ...prev, aadhaar_number: data.aadhaar_number } : prev));
+  };
+
   const handleResponseDecision = async (decisionPayload) => {
     if (!responseModalEmployee) return;
     setResponseModalError('');
@@ -3064,6 +3073,7 @@ export default function PmClientDetail() {
           previousCorrectionRejectedFields={responseModalPreviousRejectedFields}
           onDecision={handleResponseDecision}
           deciding={responseDecisionLoading}
+          onSaveAadhaarNumber={handleSaveAadhaarNumber}
           dualApprove={profile?.role === 'SUPER_ADMIN'}
         />
           </div>

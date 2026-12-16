@@ -27,6 +27,7 @@ const ACTION_OPTIONS = [
   { value: 'EMPLOYEE_REHIRED', label: 'Employee rehired' },
   { value: 'EMPLOYEE_MOBILE_UPDATED', label: 'Employee mobile corrected' },
   { value: 'EMPLOYEE_NAME_UPDATED', label: 'Employee name updated from Aadhaar' },
+  { value: 'EMPLOYEE_AADHAAR_ENTERED', label: 'Employee Aadhaar number entered' },
   { value: 'ROLE_DETAILS_SET', label: 'Role details set' },
   { value: 'ONBOARDING_INITIATED', label: 'Onboarding initiated' },
   { value: 'JOINING_STATUS_UPDATED', label: 'Joining status updated' },

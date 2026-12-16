@@ -53,6 +53,12 @@ import {
   kycVerificationType,
 } from '../utils/kycNameMismatch.js';
 import { planNameUpdate, planRehireName } from '../utils/aadhaarNameSync.js';
+import {
+  AADHAAR_MISSING_ERROR,
+  aadhaarEditError,
+  checkAadhaarNumber,
+  hasAadhaarNumber
+} from '../utils/aadhaarNumber.js';
 
 const router = Router();
 
@@ -929,6 +935,7 @@ function buildReinitiateFormResetPayload(nowIso) {
     pd_secondary_mobile_verified: false,
     aadhaar_number: null,
     aadhaar_verified: false,
+    aad_last4: null,
     aad_otp_session_id: null,
     aad_otp_transaction_id: null,
     aad_otp_requested_at: null,
@@ -4501,6 +4508,70 @@ router.get('/:id/job-app-form', async (req, res, next) => {
   }
 });
 
+// PM, allocated PL or Super Admin enters the number from the uploaded Aadhaar card.
+router.post('/:id/aadhaar-number', async (req, res, next) => {
+  try {
+    const employeeId = req.params.id;
+    const clientId = String(req.body?.client_id ?? '').trim();
+    if (!clientId) return res.status(400).json({ error: 'client_id is required.' });
+
+    const owned = await fetchOwnedClient(req, clientId);
+    if (!owned) return res.status(403).json({ error: 'Not authorized for this client' });
+    if (
+      req.user.role === 'PAYROLL_LEAD' &&
+      !(await canReviewClientAsLead({ id: req.user.id, role: req.user.role }, clientId))
+    ) {
+      return res.status(403).json({ error: NOT_ALLOCATED_ERROR });
+    }
+
+    const { data: emp, error: empErr } = await supabaseAdmin
+      .from('employees')
+      .select('id, client_id, name')
+      .eq('id', employeeId)
+      .maybeSingle();
+    if (empErr) throw empErr;
+    if (!emp || emp.client_id !== clientId) {
+      return res.status(404).json({ error: 'Employee not found for this client' });
+    }
+
+    const { data: form, error: formErr } = await supabaseAdmin
+      .from('job_app_form')
+      .select('id, aadhaar_number, aad_last4, submission_status, payroll_review_status')
+      .eq('employee_id', employeeId)
+      .maybeSingle();
+    if (formErr) throw formErr;
+    if (!form) return res.status(404).json({ error: 'Application form not found for this employee' });
+
+    const editError = aadhaarEditError(form);
+    if (editError) return res.status(400).json({ error: editError });
+    const check = checkAadhaarNumber(req.body?.aadhaar_number, form.aad_last4);
+    if (!check.ok) return res.status(400).json({ error: check.error });
+
+    const replaced = hasAadhaarNumber(form);
+    if (check.number !== form.aadhaar_number) {
+      const { error: updErr } = await supabaseAdmin
+        .from('job_app_form')
+        .update({ aadhaar_number: check.number, updated_at: new Date().toISOString() })
+        .eq('id', form.id);
+      if (updErr) throw updErr;
+
+      const ending = check.number.slice(-4);
+      await logOrgActivityFromReq(req, {
+        action: 'EMPLOYEE_AADHAAR_ENTERED',
+        entityType: 'employee',
+        entityId: employeeId,
+        clientId,
+        summary: `${replaced ? 'Corrected' : 'Entered'} Aadhaar number (ending ${ending}) for ${emp.name || employeeId}`,
+        metadata: { aadhaar_last4: ending, replaced }
+      });
+    }
+
+    return res.json({ aadhaar_number: check.number });
+  } catch (err) {
+    next(err);
+  }
+});
+
 router.post('/:id/form-review', async (req, res, next) => {
   try {
     const employeeId = req.params.id;
@@ -4601,6 +4672,10 @@ router.post('/:id/form-review', async (req, res, next) => {
     // Drastic name change from Aadhaar: approving means the PM confirmed it is the same person.
     const namePlan = planNameUpdate(emp.name, form);
     if (decisionStatus === 'APPROVED') {
+      // A Super Admin's approval is also the Payroll Lead approval, which needs the number.
+      if (req.user.role === 'SUPER_ADMIN' && !hasAadhaarNumber(form)) {
+        return res.status(400).json({ error: AADHAAR_MISSING_ERROR, code: 'AADHAAR_NUMBER_MISSING' });
+      }
       if (incorrectFromMarks.length > 0) {
         return res.status(400).json({
           error: 'Please verify this field first.',
@@ -4895,6 +4970,12 @@ router.post('/:id/payroll-form-review', async (req, res, next) => {
 
     if (decisionStatus === 'REJECTED' && !decisionReason) {
       return res.status(400).json({ error: 'Reason is required when rejecting an application.' });
+    }
+
+    if (decisionStatus === 'APPROVED') {
+      if (!hasAadhaarNumber(formFull)) {
+        return res.status(400).json({ error: AADHAAR_MISSING_ERROR, code: 'AADHAAR_NUMBER_MISSING' });
+      }
     }
 
     const skipStatutory = isNonComplianceClient(ownedPl.client_type);

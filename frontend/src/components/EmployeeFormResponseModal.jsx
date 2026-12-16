@@ -3,6 +3,8 @@ import ModalOverlay from './ModalOverlay';
 import { Z_MODAL_NESTED } from '../lib/zIndex';
 import { isNonComplianceClient, isStatutoryOnboardingField } from '../lib/clientType';
 import KycVerificationBadge from './KycVerificationBadge';
+import AadhaarNumberPanel from './AadhaarNumberPanel';
+import { canEditAadhaarNumber, hasAadhaarNumber } from '../lib/aadhaarNumber';
 import { kycVerificationType } from '../lib/kycVerification';
 
 /** Field row that carries the verification-type badge for each KYC document. */
@@ -560,7 +562,8 @@ export default function EmployeeFormResponseModal({
   deciding = false,
   reviewMode = 'program_manager',
   pmApproverName = null,
-  dualApprove = false
+  dualApprove = false,
+  onSaveAadhaarNumber
 }) {
   const isPayrollMode = reviewMode === 'payroll';
   // No decision handler: a Payroll Lead viewing a client that is not allocated to them.
@@ -579,6 +582,7 @@ export default function EmployeeFormResponseModal({
   const [activeDocumentTabId, setActiveDocumentTabId] = useState('');
   const [kycConfirmed, setKycConfirmed] = useState({});
   const [nameChangeConfirmed, setNameChangeConfirmed] = useState(false);
+  const [correctingAadhaar, setCorrectingAadhaar] = useState(false);
 
   useEffect(() => {
     if (open) {
@@ -593,11 +597,13 @@ export default function EmployeeFormResponseModal({
       setDecisionError('');
       setKycConfirmed({});
       setNameChangeConfirmed(false);
+      setCorrectingAadhaar(false);
       setRejectConfirmOpen(false);
       setRejectReason('');
       setRejectConfirmError('');
     }
-  }, [open, form, previousCorrectionRejectedFields, isPayrollMode]);
+    // By form id: saving the Aadhaar number updates `form` and must not clear the reviewer's marks.
+  }, [open, form?.id, previousCorrectionRejectedFields, isPayrollMode]);
 
   const keys = useMemo(() => (form && typeof form === 'object' ? sortedFormKeys(form) : []), [form]);
   const documentTabs = useMemo(() => {
@@ -669,6 +675,10 @@ export default function EmployeeFormResponseModal({
     !isPayrollMode && kycUnverifiedDocs.some((doc) => !kycConfirmed[doc]);
   const nameChange = form?.name_change_pending ?? null;
   const nameConfirmPending = !isPayrollMode && Boolean(nameChange) && !nameChangeConfirmed;
+  const aadhaarMissing = Boolean(form) && !hasAadhaarNumber(form);
+  // PM may approve without it; the Payroll Lead approval (and Super Admin's dual approval) needs it.
+  const aadhaarBlocksApproval = aadhaarMissing && (isPayrollMode || dualApprove);
+  const canEditAadhaar = Boolean(onSaveAadhaarNumber) && !isViewOnly && canEditAadhaarNumber(form);
   const toggleNameChangeConfirmed = () => {
     setNameChangeConfirmed((prev) => !prev);
     setDecisionError('');
@@ -717,6 +727,10 @@ export default function EmployeeFormResponseModal({
     }
     if (decisionStatus === 'APPROVED' && nameConfirmPending) {
       setDecisionError('Compare the two names and tick the confirmation before approving.');
+      return false;
+    }
+    if (decisionStatus === 'APPROVED' && aadhaarBlocksApproval) {
+      setDecisionError('Enter the Aadhaar number before approving.');
       return false;
     }
     const completeFieldMarks = Object.fromEntries(
@@ -833,6 +847,29 @@ export default function EmployeeFormResponseModal({
           {!loading && !error && form && keys.length === 0 && (
             <p className="text-sm text-slate-600">No saved field data on this application.</p>
           )}
+          {!loading && !error && form && (aadhaarMissing || correctingAadhaar) && (
+            <AadhaarNumberPanel
+              key={form.id}
+              missing={aadhaarMissing}
+              blocksApproval={aadhaarBlocksApproval}
+              currentNumber={form.aadhaar_number}
+              onSave={
+                canEditAadhaar
+                  ? async (number) => {
+                      await onSaveAadhaarNumber(number);
+                      setCorrectingAadhaar(false);
+                      setDecisionError('');
+                    }
+                  : null
+              }
+              onCancel={aadhaarMissing ? null : () => setCorrectingAadhaar(false)}
+              onViewAadhaar={
+                documentTabs.some((t) => t.fieldKey === 'kyc_aadhar_front_url')
+                  ? () => viewDocumentField('kyc_aadhar_front_url')
+                  : null
+              }
+            />
+          )}
           {!loading && !error && form && nameChange && (
             <NameChangePanel
               change={nameChange}
@@ -886,6 +923,15 @@ export default function EmployeeFormResponseModal({
                                   </div>
                                 )}
                               </div>
+                              {key === 'aadhaar_number' && provided && canEditAadhaar && !correctingAadhaar && (
+                                <button
+                                  type="button"
+                                  onClick={() => setCorrectingAadhaar(true)}
+                                  className="shrink-0 text-xs font-medium text-indigo-700 underline underline-offset-2 hover:text-indigo-900"
+                                >
+                                  Correct number
+                                </button>
+                              )}
                               {provided && markable && !isViewOnly && (
                                 <FieldIncorrectToggle
                                   fieldLabel={label}
@@ -1027,6 +1073,9 @@ export default function EmployeeFormResponseModal({
                   Confirm the unverified KYC details above to approve.
                 </p>
               )}
+              {canApprove && aadhaarBlocksApproval && (
+                <p className="text-sm font-medium text-rose-700">Enter the Aadhaar number above to approve.</p>
+              )}
               {canApprove && nameConfirmPending && (
                 <p className="text-sm font-medium text-rose-700">Confirm the name change above to approve.</p>
               )}
@@ -1034,7 +1083,7 @@ export default function EmployeeFormResponseModal({
                 <button
                   type="button"
                   onClick={() => submitDecision('APPROVED')}
-                  disabled={deciding || kycConfirmPending || nameConfirmPending}
+                  disabled={deciding || kycConfirmPending || nameConfirmPending || aadhaarBlocksApproval}
                   className="rounded-lg bg-emerald-700 px-6 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
                 >
                   {deciding ? 'Submitting...' : dualApprove && !isPayrollMode ? 'Approve (PM + PL)' : 'Approve'}

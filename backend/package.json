@@ -23,6 +23,7 @@
     "smoke:offer-emails": "node scripts/smoke-offer-letter-emails.mjs",
     "smoke:offer-service": "node scripts/smoke-offer-letter-service.mjs",
     "smoke:employee-dump": "node scripts/smoke-employee-dump.mjs",
+    "smoke:aadhaar-number": "node scripts/smoke-aadhaar-number.mjs",
     "smoke:pl-allocation": "node scripts/smoke-payroll-lead-allocation.mjs",
     "smoke:master-report": "node scripts/smoke-master-report.mjs",
     "smoke:kyc-zip": "node scripts/smoke-kyc-zip.mjs",

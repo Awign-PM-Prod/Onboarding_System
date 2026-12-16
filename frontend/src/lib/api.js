@@ -340,6 +340,11 @@ export const api = {
       `/api/employees/${encodeURIComponent(employeeId)}/job-app-form?${q.toString()}`
     );
   },
+  setEmployeeAadhaarNumber: ({ clientId, employeeId, aadhaarNumber }) =>
+    request(`/api/employees/${encodeURIComponent(employeeId)}/aadhaar-number`, {
+      method: 'POST',
+      body: JSON.stringify({ client_id: clientId, aadhaar_number: aadhaarNumber })
+    }),
   reviewEmployeeJobAppForm: ({ clientId, employeeId, payload }) =>
     request(`/api/employees/${encodeURIComponent(employeeId)}/form-review`, {
       method: 'POST',
@@ -668,13 +673,14 @@ export const api = {
     fd.append('file', file);
     return uploadRequest(`/api/public/onboarding/kyc-document-upload?${q.toString()}`, fd);
   },
-  validateKycDocument: ({ mobile, employeeId, file, kind, uanNumber }) => {
+  validateKycDocument: ({ mobile, employeeId, file, kind, uanNumber, aadhaarNumber }) => {
     const q = new URLSearchParams();
     q.set('kind', kind);
     const fd = new FormData();
     fd.append('mobile', mobile);
     if (employeeId) fd.append('employee_id', employeeId);
     if (uanNumber) fd.append('uan_number', uanNumber);
+    if (aadhaarNumber) fd.append('aadhaar_number', aadhaarNumber);
     fd.append('file', file);
     return uploadRequest(`/api/public/onboarding/kyc-document-validate?${q.toString()}`, fd);
   },

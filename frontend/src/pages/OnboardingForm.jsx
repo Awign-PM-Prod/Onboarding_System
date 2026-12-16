@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import UanWorkflowGuide from '../components/UanWorkflowGuide';
 import { api } from '../lib/api';
+import { aadhaarDigits, aadhaarNumberError, formatAadhaarInput, hasAadhaarNumber } from '../lib/aadhaarNumber';
 import {
   clientRequiresStatutoryCompliance,
   isStatutoryOnboardingField
@@ -1250,6 +1251,8 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
     String(jobForm?.aadhaar_number ?? '').trim() || String(jobForm?.aad_name ?? '').trim()
   );
 
+  const [aadhaarNumber, setAadhaarNumber] = useState(() => formatAadhaarInput(jobForm.aadhaar_number));
+  const [aadhaarTouched, setAadhaarTouched] = useState(false);
   const [frontUrl, setFrontUrl] = useState(() => jobForm.kyc_aadhar_front_url ?? '');
   const [frontFileName, setFrontFileName] = useState(() => fileNameFromStorageUrl(jobForm.kyc_aadhar_front_url ?? ''));
   const [backUrl, setBackUrl] = useState(() => jobForm.kyc_aadhar_back_url ?? '');
@@ -1309,6 +1312,8 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
 
   useEffect(() => {
     const visible = correction?.active ? correction.visibleFields : null;
+    setAadhaarNumber(formatAadhaarInput(jobForm.aadhaar_number));
+    setAadhaarTouched(false);
     const nextFrontUrl = visible?.has('kyc_aadhar_front_url') ? '' : (jobForm.kyc_aadhar_front_url ?? '');
     setFrontUrl(nextFrontUrl);
     setFrontFileName(visible?.has('kyc_aadhar_front_url') ? '' : fileNameFromStorageUrl(nextFrontUrl));
@@ -1371,6 +1376,8 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
     setPassRemoving(false);
   }, [jobForm, correction]);
 
+  const aadhaarError = aadhaarNumberError(aadhaarNumber);
+
   const uploadKyc = async (kind, file) => {
     const { url } = await api.uploadKycDocument({ mobile, employeeId, file, kind });
     return url ?? '';
@@ -1378,7 +1385,13 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
 
   const validateKyc = async (kind, file) => {
     try {
-      const validation = await api.validateKycDocument({ mobile, employeeId, file, kind });
+      const validation = await api.validateKycDocument({
+        mobile,
+        employeeId,
+        file,
+        kind,
+        aadhaarNumber: kind === 'aadhaar_front' ? aadhaarDigits(aadhaarNumber) : undefined,
+      });
       return kycValidationHint(kind, validation);
     } catch {
       return {
@@ -1405,6 +1418,12 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (aadhaarError) {
+      setAadhaarTouched(true);
+      setFrontHint(null);
+      setFrontErr('Please enter your Aadhaar number first, then upload the Aadhaar front image.');
+      return;
+    }
     if (!isAllowedOcrImageFile(file)) {
       setFrontHint(null);
       setFrontErr('Only JPG, JPEG, PNG, or WEBP images are allowed.');
@@ -1672,7 +1691,10 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
   const shouldShow = (field) => !correction?.active || correction.visibleFields.has(field);
   const isRequired = (field, fallbackRequired = false) =>
     correction?.active ? correction.requiredFields.has(field) : fallbackRequired;
+  // In a correction the number is asked for only when it is missing.
+  const showAadhaarNumber = !correction?.active || !hasAadhaarNumber(jobForm);
   const docsOk =
+    (!showAadhaarNumber || !aadhaarError) &&
     (!isRequired('kyc_aadhar_front_url', true) || Boolean(String(frontUrl).trim())) &&
     (!isRequired('kyc_aadhar_back_url', true) || Boolean(String(backUrl).trim())) &&
     (!isRequired('kyc_pan_card_url', true) || Boolean(String(panCardUrl).trim())) &&
@@ -1706,6 +1728,9 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
 
   const getPendingRequirements = () => {
     const pending = [];
+    if (showAadhaarNumber && aadhaarError) {
+      pending.push('Valid 12-digit Aadhaar number');
+    }
     if (isRequired('kyc_aadhar_front_url', true) && !String(frontUrl).trim()) {
       pending.push('Aadhaar front upload');
     } else if (shouldShow('kyc_aadhar_front_url') && (frontErr || kycHintIsBlocking(frontHint))) {
@@ -1757,6 +1782,7 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
         mobile,
         employee_id: employeeId || null,
         patch_step: 'kyc',
+        ...(showAadhaarNumber ? { aadhaar_number: aadhaarDigits(aadhaarNumber) } : {}),
         kyc_aadhar_front_url: String(frontUrl).trim(),
         kyc_aadhar_back_url: String(backUrl).trim(),
         kyc_pan_number: panNumber.trim(),
@@ -1794,9 +1820,40 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
         )}
       </div>
 
-      {(shouldShow('kyc_aadhar_front_url') || shouldShow('kyc_aadhar_back_url')) && (
+      {(showAadhaarNumber || shouldShow('kyc_aadhar_front_url') || shouldShow('kyc_aadhar_back_url')) && (
       <section className="space-y-5">
         <h3 className="text-sm font-bold uppercase tracking-wide text-slate-800">Aadhaar Card</h3>
+        {showAadhaarNumber && (
+          <div>
+            <label htmlFor="kyc-aadhaar-number" className="mb-1.5 block text-sm font-medium text-slate-800">
+              Aadhaar Number <span className="text-rose-500">*</span>
+            </label>
+            <input
+              id="kyc-aadhaar-number"
+              inputMode="numeric"
+              autoComplete="off"
+              maxLength={14}
+              placeholder="1234 5678 9012"
+              value={aadhaarNumber}
+              onChange={(e) => {
+                setAadhaarNumber(formatAadhaarInput(e.target.value));
+                setFrontErr('');
+              }}
+              onBlur={() => setAadhaarTouched(true)}
+              aria-invalid={aadhaarTouched && Boolean(aadhaarError)}
+              aria-describedby="kyc-aadhaar-number-help"
+              className={`${fieldClass(false)} tabular-nums`}
+            />
+            <p
+              id="kyc-aadhaar-number-help"
+              className={`mt-1.5 text-sm ${aadhaarTouched && aadhaarError ? 'text-rose-600' : 'text-slate-500'}`}
+            >
+              {aadhaarTouched && aadhaarError
+                ? aadhaarError
+                : 'Enter the 12 digits printed on the same Aadhaar you verified through DigiLocker.'}
+            </p>
+          </div>
+        )}
         <div className="grid gap-5">
           {shouldShow('kyc_aadhar_front_url') && (
             <DocUploadField
@@ -3959,7 +4016,11 @@ export default function OnboardingForm() {
       const optionalFields = STEP_OPTIONAL_FIELDS[step] || [];
       return optionalFields.some((k) => isEmptyForCorrection(jobFormRow?.[k]));
     };
-    const filtered = STEP_ORDER.filter((step) => hasEditableForStep(step) || hasOptionalMissingForStep(step));
+    // The form cannot be resubmitted without the Aadhaar number, which is entered in the KYC step.
+    const needsAadhaarNumber = (step) => step === 'kyc' && !hasAadhaarNumber(jobFormRow);
+    const filtered = STEP_ORDER.filter(
+      (step) => hasEditableForStep(step) || hasOptionalMissingForStep(step) || needsAadhaarNumber(step)
+    );
     if (filtered.length === 0) return ['personal', 'photo'];
     if (!filtered.includes('photo')) filtered.push('photo');
     return filtered;
