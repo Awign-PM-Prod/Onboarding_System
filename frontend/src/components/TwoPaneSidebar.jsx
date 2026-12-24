@@ -25,8 +25,8 @@ function IconLogo({ className }) {
   return (
     <img
       src="/logo.png"
-      alt="Staffing-Go logo"
-      className={`${className ?? ''} rounded-lg object-contain`}
+      alt="Staffio logo"
+      className={`${className ?? ''} rounded-md bg-white p-0.5 object-contain`}
       draggable={false}
     />
   );
@@ -334,14 +334,14 @@ export default function TwoPaneSidebar({
             to={homeTo}
             className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-white transition-opacity hover:opacity-80"
             aria-label="Home"
-            title="Staffing-Go"
+            title="Staffio"
             onClick={handleNav}
           >
             <IconLogo className="h-9 w-9" />
           </NavLink>
           {labeledRail && (
             <div className="min-w-0">
-              <p className="truncate text-sm font-semibold text-white">Staffing-Go</p>
+              <p className="truncate text-sm font-semibold text-white">Staffio</p>
             </div>
           )}
         </div>

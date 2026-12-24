@@ -11,7 +11,6 @@ import ClientStatusBadge from '../components/ClientStatusBadge';
 import ClientStatusFilter from '../components/ClientStatusFilter';
 import GlobalSearch from '../components/GlobalSearch';
 import { isClientActive, matchesClientStatusFilter } from '../lib/clientStatus';
-import { isViewOnlyForLead } from '../lib/payrollLeadAllocation';
 import {
   kycDownloadErrorMessage,
   kycZipFilename,
@@ -206,8 +205,9 @@ export default function PayrollLeadClientsPage() {
     setDownloadingMaster(true);
     setActionError('');
     try {
-      const blob = await api.downloadSuperAdminMasterReport();
-      downloadBlob(blob, 'master-report-all-clients.csv');
+      // Super Admin gets every client; a Payroll Lead gets only their allocated clients (server-side).
+      const blob = await api.downloadMasterReport();
+      downloadBlob(blob, isSuperAdminWorkspace ? 'master-report-all-clients.csv' : 'master-report-my-clients.csv');
     } catch (err) {
       setActionError(err.message || 'Could not download master report.');
     } finally {
@@ -317,7 +317,7 @@ export default function PayrollLeadClientsPage() {
             />
           </div>
           <ClientStatusFilter value={statusFilter} onChange={setStatusFilter} />
-          {isSuperAdminWorkspace && (
+          {(
             <button
               type="button"
               onClick={handleDownloadMaster}
@@ -373,7 +373,11 @@ export default function PayrollLeadClientsPage() {
       {!loading && !error && filtered.length === 0 && (
         <div className="rounded-xl border border-slate-200 bg-white p-10 text-center shadow-sm">
           <p className="font-medium text-slate-700">
-            {search || statusFilter !== 'ALL' ? 'No clients match your filters.' : 'No clients yet.'}
+            {search || statusFilter !== 'ALL'
+              ? 'No clients match your filters.'
+              : isSuperAdminWorkspace
+                ? 'No clients yet.'
+                : 'No clients are allocated to you yet. Ask a Super Admin to allocate clients.'}
           </p>
           {!search && statusFilter === 'ALL' && (
             <Link
@@ -482,7 +486,6 @@ export default function PayrollLeadClientsPage() {
                     <td className="px-3 py-3 text-slate-700">{c.program_manager_name || '—'}</td>
                     <td className="px-3 py-3 text-slate-700">
                       {c.payroll_lead_name || <span className="text-amber-700">Unallocated</span>}
-                      {isViewOnlyForLead(c) && <p className="mt-0.5 text-xs text-slate-500">View only for you</p>}
                     </td>
                     <td className="px-3 py-3 whitespace-nowrap text-slate-500">
                       {formatContractPeriod(
@@ -513,7 +516,7 @@ export default function PayrollLeadClientsPage() {
                         >
                           {exportingId === c.id ? 'Exporting…' : 'Export'}
                         </button>
-                        {isSuperAdminWorkspace && (
+                        {(
                           <button
                             type="button"
                             onClick={() => downloadKyc(c)}

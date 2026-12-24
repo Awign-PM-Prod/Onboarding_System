@@ -8,10 +8,20 @@ import { buildJobAppFormExportCsv } from '../jobAppFormExport.js';
 import { normalizeIndianState } from '../utils/indianStates.js';
 import { logOrgActivityFromReq } from '../utils/orgActivityLog.js';
 import { applyCushion, normalizeRegionName, normalizeWageZone } from '../utils/wageConfig.js';
-import { listAccessibleClientIds } from '../utils/roleAccess.js';
+import { canAccessClientAsLead, listAccessibleClientIds } from '../utils/roleAccess.js';
 import { isProgramManagerForClient } from '../utils/clientProgramManagers.js';
 import { canReviewClientAsLead } from '../utils/clientPayrollLeads.js';
 import { NOT_ALLOCATED_ERROR } from '../utils/payrollLeadAllocationCore.js';
+import { fetchAllRows } from '../utils/supabasePaginate.js';
+import {
+  bulkPlanFingerprint,
+  buildBulkTemplateCsv,
+  normalizeMobile as normalizeBulkMobile,
+  planBulkRows,
+  rowsFromMatrix
+} from '../utils/bulkEmployeeUpdateCore.js';
+import { statusFromExitCode } from '../utils/attendanceLwd.js';
+import { applyAttendanceRowChanges, canUserEditSheet, removeEmployeesFromLaterSheets } from './attendance.js';
 import { invokeResendEmail } from '../utils/sendEmail.js';
 import { logMailSendEvents } from '../utils/mailSendEvents.js';
 import { fetchMinMonthlyWage } from '../utils/wageMinimums.js';
@@ -498,7 +508,10 @@ async function fetchOwnedClient(req, clientId) {
     .maybeSingle();
   if (error) throw error;
   if (!data) return null;
-  if (userRow?.role === 'SUPER_ADMIN' || userRow?.role === 'PAYROLL_LEAD') return data;
+  if (userRow?.role === 'SUPER_ADMIN') return data;
+  if (userRow?.role === 'PAYROLL_LEAD') {
+    return (await canAccessClientAsLead({ id: req.user.id, role: userRow.role }, clientId)) ? data : null;
+  }
   const ownedByPm = await isProgramManagerForClient(req.user.id, clientId);
   return ownedByPm ? data : null;
 }
@@ -519,6 +532,7 @@ async function fetchPayrollLeadOwnedClient(req, clientId) {
     .maybeSingle();
   if (error) throw error;
   if (!data) return null;
+  if (!(await canAccessClientAsLead({ id: req.user.id, role: userRow.role }, clientId))) return null;
   return data;
 }
 
@@ -2680,7 +2694,7 @@ router.post('/:id/transfer-project', async (req, res, next) => {
 
     const { data: employeeRow, error: employeeErr } = await supabaseAdmin
       .from('employees')
-      .select('id, client_id, name, mobile')
+      .select('id, client_id, name, mobile, emp_code')
       .eq('id', employeeId)
       .maybeSingle();
     if (employeeErr) throw employeeErr;
@@ -2710,6 +2724,8 @@ router.post('/:id/transfer-project', async (req, res, next) => {
         left_at: now,
         left_reason: transferReason,
         transferred_by: req.user.id,
+        // The transfer clears employees.emp_code; keep the Employee ID they had here.
+        emp_code: employeeRow.emp_code ?? null,
         updated_at: now,
       })
       .eq('id', activeAssignment.id);
@@ -2827,6 +2843,75 @@ router.get('/rehire-lookup', async (req, res, next) => {
   }
 });
 
+/**
+ * Mark an employee Exited from a client: closes the active assignment, clears the engagement fields and
+ * cancels pending salary changes. Used by the PM exit and the bulk LWD upload so both behave the same.
+ * Exiting clears employees.emp_code (the attendance roster relies on that), so the Employee ID — and the
+ * LWD when given — are kept on the closed assignment. Throws errors with .status (400 / 404).
+ */
+async function exitEmployeeFromClient({ employeeId, clientId: sourceClientId, reason: exitReason, actorUserId, lastWorkingDay = null }) {
+  const fail = (status, message) => Object.assign(new Error(message), { status });
+  const { data: employeeRow, error: employeeErr } = await supabaseAdmin
+    .from('employees')
+    .select('id, client_id, name, mobile, onboarding_status, emp_code')
+    .eq('id', employeeId)
+    .maybeSingle();
+  if (employeeErr) throw employeeErr;
+  if (!employeeRow || String(employeeRow.client_id ?? '') !== sourceClientId) {
+    throw fail(404, 'Employee not found in this project.');
+  }
+  if (String(employeeRow.onboarding_status ?? '').trim().toUpperCase() === 'EXITED') {
+    throw fail(400, 'Employee is already exited.');
+  }
+
+  const now = new Date().toISOString();
+  await ensureActiveAssignmentHistory([{ id: employeeRow.id, client_id: sourceClientId }]);
+
+  const { data: activeAssignRows, error: activeAssignErr } = await supabaseAdmin
+    .from('employee_project_assignments')
+    .select('id, client_id')
+    .eq('employee_id', employeeId)
+    .eq('assignment_status', 'ACTIVE')
+    .limit(1);
+  if (activeAssignErr) throw activeAssignErr;
+  const activeAssignment = (activeAssignRows ?? [])[0] ?? null;
+  if (!activeAssignment || String(activeAssignment.client_id ?? '') !== sourceClientId) {
+    throw fail(400, 'Employee does not have an active assignment in the selected project.');
+  }
+
+  const { error: closeAssignErr } = await supabaseAdmin
+    .from('employee_project_assignments')
+    .update({
+      assignment_status: 'INACTIVE',
+      left_at: now,
+      left_reason: exitReason,
+      transferred_by: actorUserId,
+      emp_code: employeeRow.emp_code ?? null,
+      ...(lastWorkingDay ? { last_working_day: lastWorkingDay } : {}),
+      updated_at: now,
+    })
+    .eq('id', activeAssignment.id);
+  if (closeAssignErr) throw closeAssignErr;
+
+  const { data: updatedEmployee, error: employeeUpdateErr } = await supabaseAdmin
+    .from('employees')
+    .update({
+      ...buildEngagementClearFields(),
+      onboarding_status: 'EXITED',
+    })
+    .eq('id', employeeId)
+    .select('*')
+    .maybeSingle();
+  if (employeeUpdateErr) throw employeeUpdateErr;
+
+  await cancelPendingSalaryChangeRequests(employeeId, {
+    reviewedBy: actorUserId,
+    reviewNote: 'Canceled because the employee exited the project'
+  });
+
+  return { employee: updatedEmployee, employeeName: employeeRow.name, exitedAt: now };
+}
+
 router.post('/:id/exit-project', async (req, res, next) => {
   try {
     const employeeId = String(req.params.id ?? '').trim();
@@ -2840,70 +2925,26 @@ router.post('/:id/exit-project', async (req, res, next) => {
     const ownedSource = await fetchProgramManagerOwnedClient(req, sourceClientId);
     if (!ownedSource) return res.status(403).json({ error: 'Not authorized for this client.' });
 
-    const { data: employeeRow, error: employeeErr } = await supabaseAdmin
-      .from('employees')
-      .select('id, client_id, name, mobile, onboarding_status')
-      .eq('id', employeeId)
-      .maybeSingle();
-    if (employeeErr) throw employeeErr;
-    if (!employeeRow || String(employeeRow.client_id ?? '') !== sourceClientId) {
-      return res.status(404).json({ error: 'Employee not found in this project.' });
-    }
-    if (String(employeeRow.onboarding_status ?? '').trim().toUpperCase() === 'EXITED') {
-      return res.status(400).json({ error: 'Employee is already exited.' });
-    }
-
-    const now = new Date().toISOString();
-    await ensureActiveAssignmentHistory([{ id: employeeRow.id, client_id: sourceClientId }]);
-
-    const { data: activeAssignRows, error: activeAssignErr } = await supabaseAdmin
-      .from('employee_project_assignments')
-      .select('id, client_id')
-      .eq('employee_id', employeeId)
-      .eq('assignment_status', 'ACTIVE')
-      .limit(1);
-    if (activeAssignErr) throw activeAssignErr;
-    const activeAssignment = (activeAssignRows ?? [])[0] ?? null;
-    if (!activeAssignment || String(activeAssignment.client_id ?? '') !== sourceClientId) {
-      return res.status(400).json({
-        error: 'Employee does not have an active assignment in the selected project.'
+    let exited;
+    try {
+      exited = await exitEmployeeFromClient({
+        employeeId,
+        clientId: sourceClientId,
+        reason: exitReason,
+        actorUserId: req.user.id
       });
+    } catch (err) {
+      if (err.status) return res.status(err.status).json({ error: err.message });
+      throw err;
     }
-
-    const { error: closeAssignErr } = await supabaseAdmin
-      .from('employee_project_assignments')
-      .update({
-        assignment_status: 'INACTIVE',
-        left_at: now,
-        left_reason: exitReason,
-        transferred_by: req.user.id,
-        updated_at: now,
-      })
-      .eq('id', activeAssignment.id);
-    if (closeAssignErr) throw closeAssignErr;
-
-    const { data: updatedEmployee, error: employeeUpdateErr } = await supabaseAdmin
-      .from('employees')
-      .update({
-        ...buildEngagementClearFields(),
-        onboarding_status: 'EXITED',
-      })
-      .eq('id', employeeId)
-      .select('*')
-      .maybeSingle();
-    if (employeeUpdateErr) throw employeeUpdateErr;
-
-    await cancelPendingSalaryChangeRequests(employeeId, {
-      reviewedBy: req.user.id,
-      reviewNote: 'Canceled because the employee exited the project'
-    });
+    const { employee: updatedEmployee, employeeName, exitedAt: now } = exited;
 
     await logOrgActivityFromReq(req, {
       action: 'EMPLOYEE_EXITED',
       entityType: 'employee',
       entityId: employeeId,
       clientId: sourceClientId,
-      summary: `Marked ${employeeRow.name || 'employee'} as exited`,
+      summary: `Marked ${employeeName || 'employee'} as exited`,
       metadata: { reason: exitReason }
     });
 
@@ -4103,6 +4144,353 @@ router.get('/identity-numbers/export', async (req, res, next) => {
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="uan-esic-template.csv"');
     return res.send(csv);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// Bulk Employee ID / LWD upload (PM of the client, allocated PL, Super Admin).
+// Template: Employee Name, Mobile, Email, Employee ID, LWD (DD-MM-YYYY), Exit Reason.
+// ---------------------------------------------------------------------------------------------
+
+/** Today in India (YYYY-MM-DD): an LWD may not be after it. */
+function todayInIndia() {
+  return new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+function isoToDdMmYyyy(iso) {
+  const [y, m, d] = String(iso).slice(0, 10).split('-');
+  return `${d}-${m}-${y}`;
+}
+
+/** Uploaded .csv / .xlsx → matrix of trimmed strings (Excel dates become DD-MM-YYYY). */
+async function readBulkUpdateMatrix(file) {
+  if (!file?.buffer) return { error: 'Choose a .csv or .xlsx file to upload.' };
+  const name = String(file.originalname || '').toLowerCase();
+  const mime = String(file.mimetype || '').toLowerCase();
+  const isCsv = name.endsWith('.csv') || mime === 'text/csv' || mime === 'application/csv';
+  const isXlsx = name.endsWith('.xlsx') || mime === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  if (!isCsv && !isXlsx) return { error: 'Only .csv and .xlsx files are supported.' };
+  const cell = (v) => {
+    if (v instanceof Date && !Number.isNaN(v.getTime())) return isoToDdMmYyyy(v.toISOString());
+    return v == null ? '' : String(v).trim();
+  };
+  try {
+    if (isCsv) {
+      // Keep blank lines so preview row numbers match the spreadsheet (rowsFromMatrix skips them).
+      const { data, errors } = Papa.parse(file.buffer.toString('utf8'), { header: false, skipEmptyLines: false });
+      const fatal = (errors || []).find((e) => e.type === 'Quotes');
+      if (fatal) return { error: `CSV parse error: ${fatal.message}` };
+      return { matrix: (data || []).map((r) => r.map(cell)) };
+    }
+    const rows = await readXlsxFile(file.buffer);
+    return { matrix: rows.map((r) => r.map(cell)) };
+  } catch (err) {
+    return { error: err?.message || 'Could not read the file.' };
+  }
+}
+
+/**
+ * Attendance sheets of the client this user may edit right now (same rule as the attendance page:
+ * unlocked, and for a PM only when the sheet's edit scope lets them). Returns Map<sheetId, sheet>.
+ */
+async function editableAttendanceSheets(clientId, user) {
+  const { data: sheets, error } = await supabaseAdmin
+    .from('attendance_sheets')
+    .select('*')
+    .eq('client_id', clientId)
+    .eq('locked', false);
+  if (error) throw error;
+  const ids = (sheets ?? []).map((s) => s.id);
+  const grantsBySheet = new Map();
+  if (ids.length) {
+    const { data: grants, error: gErr } = await supabaseAdmin
+      .from('attendance_edit_grants')
+      .select('sheet_id, user_id')
+      .in('sheet_id', ids);
+    if (gErr) throw gErr;
+    for (const g of grants ?? []) {
+      if (!grantsBySheet.has(g.sheet_id)) grantsBySheet.set(g.sheet_id, []);
+      grantsBySheet.get(g.sheet_id).push(g.user_id);
+    }
+  }
+  const access = {
+    isPl: user.role === 'SUPER_ADMIN' || user.role === 'PAYROLL_LEAD',
+    isPm: user.role === 'PROGRAM_MANAGER',
+    user: { id: user.id }
+  };
+  return new Map(
+    (sheets ?? [])
+      .filter((s) => canUserEditSheet(s, access, grantsBySheet.get(s.id) ?? []))
+      .map((s) => [s.id, s])
+  );
+}
+
+/** The client's attendance sheet for the calendar month of an LWD (grids are calendar months). */
+async function attendanceSheetForLwd(clientId, lwdIso) {
+  const { data, error } = await supabaseAdmin
+    .from('attendance_sheets')
+    .select('*')
+    .eq('client_id', clientId)
+    .eq('attendance_month', `${lwdIso.slice(0, 7)}-01`)
+    .maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
+function monthLabel(iso) {
+  return new Date(`${iso.slice(0, 7)}-01T00:00:00Z`).toLocaleDateString('en-GB', {
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'UTC'
+  });
+}
+
+/** Read + validate an upload for a client → { rows, summary, warnings, fingerprint, editableSheets } or { error }. */
+async function planBulkEmployeeUpdate(clientId, file, user) {
+  const read = await readBulkUpdateMatrix(file);
+  if (read.error) return { error: read.error };
+  const parsed = rowsFromMatrix(read.matrix);
+  if (parsed.error) return { error: parsed.error };
+  if (parsed.rows.length === 0) return { error: 'The file has no employee rows.' };
+  if (parsed.rows.length > 2000) return { error: 'Upload at most 2000 rows at a time.' };
+
+  const employees = await fetchAllRows(() =>
+    supabaseAdmin
+      .from('employees')
+      .select('id, name, mobile, emp_code, joining_status, date_of_joining, joining_actual_date, onboarding_status')
+      .eq('client_id', clientId)
+      .neq('onboarding_status', 'EXITED')
+      .order('id', { ascending: true })
+  );
+  const employeesByMobile = new Map();
+  for (const e of employees) {
+    const m = normalizeBulkMobile(e.mobile);
+    if (m) employeesByMobile.set(m, e);
+  }
+
+  const codes = [...new Set(parsed.rows.map((r) => r.empCode).filter(Boolean))];
+  const empCodeOwners = new Map();
+  for (let i = 0; i < codes.length; i += 200) {
+    const { data, error } = await supabaseAdmin
+      .from('employees')
+      .select('id, emp_code')
+      .in('emp_code', codes.slice(i, i + 200));
+    if (error) throw error;
+    for (const r of data ?? []) empCodeOwners.set(r.emp_code, r.id);
+  }
+
+  const rows = planBulkRows({ rows: parsed.rows, employeesByMobile, empCodeOwners, today: todayInIndia() });
+
+  const editableSheets = await editableAttendanceSheets(clientId, user);
+  const warnings = [];
+  const months = [...new Set(rows.filter((r) => r.lwd).map((r) => r.lwd.date.slice(0, 7)))];
+  for (const ym of months) {
+    const sheet = await attendanceSheetForLwd(clientId, `${ym}-01`);
+    if (sheet && !editableSheets.has(sheet.id)) {
+      warnings.push(
+        sheet.locked
+          ? `Attendance for ${monthLabel(ym)} is locked — ask to unlock to apply the LWD there. The employees will still be marked Exited.`
+          : `You cannot edit attendance for ${monthLabel(ym)}, so the LWD will not be written there. The employees will still be marked Exited.`
+      );
+    }
+  }
+  const summary = {
+    update: rows.filter((r) => r.status === 'update').length,
+    no_change: rows.filter((r) => r.status === 'no_change').length,
+    error: rows.filter((r) => r.status === 'error').length
+  };
+  return { rows, summary, warnings, fingerprint: bulkPlanFingerprint(rows, warnings), editableSheets };
+}
+
+// GET /api/employees/bulk-update/template — header row only.
+router.get('/bulk-update/template', (_req, res) => {
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="employee-update-template.csv"');
+  res.send(buildBulkTemplateCsv());
+});
+
+// POST /api/employees/bulk-update/preview (multipart: file, client_id)
+router.post('/bulk-update/preview', upload.single('file'), async (req, res, next) => {
+  try {
+    const clientId = String(req.body?.client_id ?? '').trim();
+    if (!clientId) return res.status(400).json({ error: 'client_id is required.' });
+    const owned = await fetchOwnedClient(req, clientId);
+    if (!owned) return res.status(403).json({ error: 'Not authorized for this client' });
+    const planned = await planBulkEmployeeUpdate(clientId, req.file, { id: req.user.id, role: req.user.role });
+    if (planned.error) return res.status(400).json({ error: planned.error });
+    const { editableSheets: _sheets, ...body } = planned;
+    return res.json(body);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/employees/bulk-update/apply (multipart: file, client_id)
+// Re-validates on the server; refuses if any row has an error. Rows are applied one by one, so a row
+// that fails while applying is reported in `failed` and the others still go through.
+router.post('/bulk-update/apply', upload.single('file'), async (req, res, next) => {
+  try {
+    const clientId = String(req.body?.client_id ?? '').trim();
+    if (!clientId) return res.status(400).json({ error: 'client_id is required.' });
+    const owned = await fetchOwnedClient(req, clientId);
+    if (!owned) return res.status(403).json({ error: 'Not authorized for this client' });
+    const planned = await planBulkEmployeeUpdate(clientId, req.file, { id: req.user.id, role: req.user.role });
+    if (planned.error) return res.status(400).json({ error: planned.error });
+    const { editableSheets, ...plannedBody } = planned;
+    if (planned.summary.error > 0) {
+      return res.status(409).json({ error: 'Some rows have errors. Fix them and upload the file again.', ...plannedBody });
+    }
+    // Apply exactly what the preview showed: if anything changed since, show the new preview instead.
+    if (String(req.body?.fingerprint ?? '') !== planned.fingerprint) {
+      return res.status(409).json({
+        error: 'Something changed since the preview. Check the updated preview and apply again.',
+        code: 'BULK_PLAN_CHANGED',
+        ...plannedBody
+      });
+    }
+
+    const actorUserId = req.user.id;
+    const actorRole = req.user.role;
+    const unlockedSheetIds = [...editableSheets.keys()];
+
+    let updatedIds = 0;
+    let exited = 0;
+    const failed = [];
+    for (const row of planned.rows.filter((r) => r.status === 'update')) {
+      try {
+        let currentCode = null;
+        if (row.empCode) {
+          const { error: codeErr } = await supabaseAdmin
+            .from('employees')
+            .update({ emp_code: row.empCode.to, updated_at: new Date().toISOString() })
+            .eq('id', row.employeeId);
+          if (codeErr) {
+            if (codeErr.code === '23505') throw Object.assign(new Error(`Employee ID ${row.empCode.to} already exists.`), { status: 409 });
+            throw codeErr;
+          }
+          // Attendance rows are keyed by the code: move the sheets this user can edit to the new one.
+          // Rows linked to the employee first; unlinked rows only by the old code.
+          if (unlockedSheetIds.length) {
+            const stamp = { emp_code: row.empCode.to, updated_at: new Date().toISOString() };
+            const { error: attErr } = await supabaseAdmin
+              .from('attendance_rows')
+              .update(stamp)
+              .in('sheet_id', unlockedSheetIds)
+              .eq('employee_id', row.employeeId);
+            if (attErr) throw attErr;
+            if (row.empCode.from) {
+              const { error: att2Err } = await supabaseAdmin
+                .from('attendance_rows')
+                .update(stamp)
+                .in('sheet_id', unlockedSheetIds)
+                .is('employee_id', null)
+                .eq('emp_code', row.empCode.from);
+              if (att2Err) throw att2Err;
+            }
+          }
+          updatedIds += 1;
+          await logOrgActivityFromReq(req, {
+            action: 'EMPLOYEE_ID_UPDATED',
+            entityType: 'employee',
+            entityId: row.employeeId,
+            clientId,
+            summary: `Employee ID of ${row.name || 'employee'}: ${row.empCode.from || '—'} → ${row.empCode.to} (bulk upload)`,
+            metadata: { from: row.empCode.from, to: row.empCode.to }
+          });
+          currentCode = row.empCode.to;
+        }
+
+        if (row.lwd) {
+          const { date, exitCode } = row.lwd;
+          const statusLabel = statusFromExitCode(exitCode);
+          if (!currentCode) {
+            const { data: emp, error: empErr } = await supabaseAdmin
+              .from('employees')
+              .select('emp_code')
+              .eq('id', row.employeeId)
+              .maybeSingle();
+            if (empErr) throw empErr;
+            currentCode = emp?.emp_code ?? null;
+          }
+          const monthSheet = await attendanceSheetForLwd(clientId, date);
+          const sheet = monthSheet && editableSheets.has(monthSheet.id) ? monthSheet : null;
+          let attendanceRow = null;
+          if (sheet) {
+            // The employee's own row first; an unlinked row only by their code.
+            const { data: byId, error: byIdErr } = await supabaseAdmin
+              .from('attendance_rows')
+              .select('id')
+              .eq('sheet_id', sheet.id)
+              .eq('employee_id', row.employeeId)
+              .limit(1);
+            if (byIdErr) throw byIdErr;
+            attendanceRow = (byId ?? [])[0] ?? null;
+            if (!attendanceRow && currentCode) {
+              const { data: byCode, error: byCodeErr } = await supabaseAdmin
+                .from('attendance_rows')
+                .select('id')
+                .eq('sheet_id', sheet.id)
+                .is('employee_id', null)
+                .eq('emp_code', currentCode)
+                .limit(1);
+              if (byCodeErr) throw byCodeErr;
+              attendanceRow = (byCode ?? [])[0] ?? null;
+            }
+          }
+          if (attendanceRow) {
+            // Same path as editing the LWD on the attendance sheet: marks after it go, the exit code is
+            // stamped, paid days are recalculated and later unlocked sheets drop the employee.
+            await applyAttendanceRowChanges({
+              clientId,
+              sheet,
+              changes: [{ row_id: attendanceRow.id, lwd: date, status_label: statusLabel }],
+              actorUserId,
+              actorRole
+            });
+          } else if (currentCode) {
+            await removeEmployeesFromLaterSheets({
+              clientId,
+              exits: [{ emp_code: currentCode, lwd: date, status_label: statusLabel }],
+              actorUserId,
+              actorRole
+            });
+          }
+
+          const reason = `Last working day ${isoToDdMmYyyy(date)} (bulk upload)`;
+          await exitEmployeeFromClient({
+            employeeId: row.employeeId,
+            clientId,
+            reason,
+            actorUserId,
+            lastWorkingDay: date
+          });
+          exited += 1;
+          await logOrgActivityFromReq(req, {
+            action: 'EMPLOYEE_EXITED',
+            entityType: 'employee',
+            entityId: row.employeeId,
+            clientId,
+            summary: `Marked ${row.name || 'employee'} as exited (LWD ${isoToDdMmYyyy(date)}, ${statusLabel})`,
+            metadata: { reason, last_working_day: date, exit_code: exitCode, source: 'bulk_upload' }
+          });
+        }
+      } catch (err) {
+        if (!err?.status) console.error('[employees/bulk-update/apply]', err?.message || err);
+        failed.push({ line: row.line, name: row.name, error: err?.status ? err.message : 'Could not apply this row.' });
+      }
+    }
+
+    await logOrgActivityFromReq(req, {
+      action: 'EMPLOYEE_BULK_UPDATE',
+      entityType: 'employees',
+      clientId,
+      summary: `Bulk update: ${updatedIds} Employee ID(s) updated, ${exited} employee(s) exited${failed.length ? `, ${failed.length} failed` : ''}`,
+      metadata: { updated_ids: updatedIds, exited, failed: failed.length, rows: planned.rows.length }
+    });
+
+    return res.json({ updated: updatedIds, exited, failed, warnings: planned.warnings });
   } catch (err) {
     next(err);
   }

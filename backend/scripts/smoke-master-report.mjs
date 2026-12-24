@@ -56,7 +56,11 @@ const form = {
 const assignment = { assigned_at: '2026-11-18T05:00:00Z', left_at: null };
 
 check('headers: the 20 original columns, then the 33 template columns', () => {
-  assert.deepEqual(MASTER_REPORT_HEADERS, [...ORIGINAL_HEADERS, ...EMPLOYEE_DUMP_HEADERS]);
+  // emp_code is already an original column, so the dump's Employee ID is not repeated.
+  assert.deepEqual(MASTER_REPORT_HEADERS, [
+    ...ORIGINAL_HEADERS,
+    ...EMPLOYEE_DUMP_HEADERS.filter((h) => h !== 'Employee ID')
+  ]);
   assert.equal(new Set(MASTER_REPORT_HEADERS).size, 53);
 });
 
@@ -72,7 +76,7 @@ check('original columns keep their raw values', () => {
 check('employee not approved by PL still gets every template value', () => {
   const row = buildMasterReportRow({ employee, client, form, assignment });
   const dump = buildEmployeeDumpRow({ employee, client, form, assignment });
-  for (const h of EMPLOYEE_DUMP_HEADERS) assert.equal(row[h], dump[h], h);
+  for (const h of EMPLOYEE_DUMP_HEADERS.filter((x) => x !== 'Employee ID')) assert.equal(row[h], dump[h], h);
   assert.equal(row['Aadhar No'], '123412341234');
   assert.equal(row['Staffing Status'], 'Awaiting Joining');
 });

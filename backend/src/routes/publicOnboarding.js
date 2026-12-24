@@ -1,5 +1,12 @@
 import { randomUUID } from 'crypto';
-import { checkAadhaarNumber, hasAadhaarNumber, last4FromProviderUid } from '../utils/aadhaarNumber.js';
+import {
+  AADHAAR_LAST4_MISMATCH,
+  checkAadhaarNumber,
+  confirmNumberError,
+  digilockerNumberDecision,
+  hasAadhaarNumber,
+  last4FromProviderUid
+} from '../utils/aadhaarNumber.js';
 import { Router } from 'express';
 import multer from 'multer';
 import { supabaseAdmin } from '../supabase.js';
@@ -1817,10 +1824,25 @@ router.post('/aadhaar/digilocker/start', async (req, res, next) => {
       return res.status(400).json({ error: 'mobile must be a valid 10-digit number' });
     }
 
+    // The employee types the full number first; DigiLocker only returns the last 4 digits to check it against.
+    const aadhaarCheck = checkAadhaarNumber(req.body?.aadhaar_number, null);
+    if (!aadhaarCheck.ok) {
+      return res.status(400).json({ error: aadhaarCheck.error });
+    }
+
     const row = await resolveOnboardingEmployee(mobile, employeeIdFilter || null);
     if (!row) {
       return res.status(400).json({ error: 'No matching onboarding record for this mobile number.' });
     }
+    // A submitted / approved form keeps its Aadhaar number: it cannot be replaced from here.
+    const { data: formLockRow, error: formLockErr } = await supabaseAdmin
+      .from('job_app_form')
+      .select('review_status, submission_status')
+      .eq('employee_id', row.id)
+      .maybeSingle();
+    if (formLockErr) throw formLockErr;
+    const startLockError = formLockRow ? getFormEditLockError(row, formLockRow) : null;
+    if (startLockError) return res.status(400).json({ error: startLockError });
 
     const uniqueId = randomUUID();
     const redirectionUrl = buildDigilockerRedirectionUrl({
@@ -1858,6 +1880,7 @@ router.post('/aadhaar/digilocker/start', async (req, res, next) => {
         mobile: row.mobile,
         email: row.email ?? null,
         designation: row.designation ?? null,
+        aadhaar_number: aadhaarCheck.number,
         aadhaar_verified: false,
         aad_otp_session_id: uniqueId,
         aad_otp_transaction_id: unifiedTransactionId,
@@ -1979,13 +2002,20 @@ router.post('/aadhaar/digilocker/complete', async (req, res, next) => {
 
     const providerUid = String(mapped.uid ?? '').replace(/\D/g, '');
     const existingAadhaar = String(formCurrent?.aadhaar_number ?? '').replace(/\D/g, '');
-    // Digilocker returns masked Aadhaar (e.g. last 4). Never persist partial digits as aadhaar_number;
-    // the employee types the full number in the KYC step. Keep an earlier one only if it still matches.
-    const persistedAadhaarNumber = TWELVE_DIGIT_REGEX.test(providerUid)
-      ? providerUid
-      : TWELVE_DIGIT_REGEX.test(existingAadhaar) && existingAadhaar.endsWith(mapped.uidLast4 ?? '')
-        ? existingAadhaar
-        : null;
+    // Digilocker returns masked Aadhaar (last 4). Never persist partial digits as aadhaar_number.
+    // The number typed before Digilocker is kept only if it ends with those last 4. On a mismatch the
+    // Digilocker details are still saved, but the number is cleared and the Aadhaar stays unverified
+    // until the employee corrects it (POST /aadhaar/digilocker/confirm-number).
+    const numberDecision = TWELVE_DIGIT_REGEX.test(providerUid)
+      ? 'provider_full'
+      : digilockerNumberDecision(existingAadhaar, mapped.uidLast4);
+    const lastFourMismatch = numberDecision === 'mismatch';
+    const persistedAadhaarNumber =
+      numberDecision === 'provider_full'
+        ? providerUid
+        : numberDecision === 'match' || numberDecision === 'no_last4'
+          ? existingAadhaar
+          : null;
     const now = new Date().toISOString();
     const employeeName = await applyAadhaarNameToEmployee(row, aadName);
     const { error: upsertErr } = await supabaseAdmin.from('job_app_form').upsert(
@@ -2009,7 +2039,7 @@ router.post('/aadhaar/digilocker/complete', async (req, res, next) => {
         aad_pincode: aadPincode || null,
         aad_otp_transaction_id:
           String(edgeResult?.transactionId ?? unifiedTransactionId).trim() || null,
-        aadhaar_verified: true,
+        aadhaar_verified: !lastFourMismatch,
         pd_city: pdCityFromAadDistrict(aadDistrict),
         pd_age: computePdAgeFromAadDob(aadDob),
         updated_at: now,
@@ -2034,6 +2064,26 @@ router.post('/aadhaar/digilocker/complete', async (req, res, next) => {
       });
     }
 
+    const aadhaarDetails = {
+      aad_profile_photo: String(persistedRow?.aad_profile_photo ?? ''),
+      aad_name: String(persistedRow?.aad_name ?? ''),
+      aad_care_of: String(persistedRow?.aad_care_of ?? ''),
+      aad_dob: persistedRow?.aad_dob ?? null,
+      aad_gender: String(persistedRow?.aad_gender ?? ''),
+      aad_address: String(persistedRow?.aad_address ?? ''),
+      aad_state: String(persistedRow?.aad_state ?? ''),
+      aad_district: String(persistedRow?.aad_district ?? ''),
+      aad_pincode: String(persistedRow?.aad_pincode ?? ''),
+    };
+    if (lastFourMismatch) {
+      return res.status(409).json({
+        error:
+          'The Aadhaar number you entered does not match the Aadhaar verified on DigiLocker. Please correct it.',
+        code: AADHAAR_LAST4_MISMATCH,
+        aadhaarDetails,
+      });
+    }
+
     return res.json({
       verified: true,
       aadhaar_number: String(persistedRow?.aadhaar_number ?? '').trim() || '',
@@ -2047,6 +2097,71 @@ router.post('/aadhaar/digilocker/complete', async (req, res, next) => {
         aad_state: String(persistedRow?.aad_state ?? ''),
         aad_district: String(persistedRow?.aad_district ?? ''),
         aad_pincode: String(persistedRow?.aad_pincode ?? ''),
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// After a Digilocker last-4 mismatch: the Digilocker details are already saved, so the employee only
+// corrects the number. It must pass the check digit and end with the last 4 Digilocker returned.
+router.post('/aadhaar/digilocker/confirm-number', async (req, res, next) => {
+  try {
+    const mobile = normalizeMobile(req.body?.mobile);
+    const employeeIdFilter = String(req.body?.employee_id ?? '').trim();
+    if (!TEN_DIGIT_REGEX.test(mobile)) {
+      return res.status(400).json({ error: 'mobile must be a valid 10-digit number' });
+    }
+
+    const row = await resolveOnboardingEmployee(mobile, employeeIdFilter || null);
+    if (!row) {
+      return res.status(400).json({ error: 'No matching onboarding record for this mobile number.' });
+    }
+
+    const { data: form, error: formErr } = await supabaseAdmin
+      .from('job_app_form')
+      .select(
+        'aadhaar_number, aadhaar_verified, review_status, submission_status, aad_last4, aad_profile_photo, aad_name, aad_care_of, aad_dob, aad_gender, aad_address, aad_state, aad_district, aad_pincode'
+      )
+      .eq('employee_id', row.id)
+      .eq('mobile', mobile)
+      .maybeSingle();
+    if (formErr) throw formErr;
+    // Only right after a DigiLocker last-4 mismatch, and never on a submitted / approved form.
+    const notAllowed = confirmNumberError(form, form ? getFormEditLockError(row, form) : null);
+    if (notAllowed) return res.status(400).json({ error: notAllowed });
+    const last4 = String(form.aad_last4).trim();
+
+    const aadhaarCheck = checkAadhaarNumber(req.body?.aadhaar_number, last4);
+    if (!aadhaarCheck.ok) {
+      return res.status(400).json({ error: aadhaarCheck.error, code: AADHAAR_LAST4_MISMATCH });
+    }
+
+    const { error: updErr } = await supabaseAdmin
+      .from('job_app_form')
+      .update({
+        aadhaar_number: aadhaarCheck.number,
+        aadhaar_verified: true,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('employee_id', row.id)
+      .eq('mobile', mobile);
+    if (updErr) throw updErr;
+
+    return res.json({
+      verified: true,
+      aadhaar_number: aadhaarCheck.number,
+      aadhaarDetails: {
+        aad_profile_photo: String(form.aad_profile_photo ?? ''),
+        aad_name: String(form.aad_name ?? ''),
+        aad_care_of: String(form.aad_care_of ?? ''),
+        aad_dob: form.aad_dob ?? null,
+        aad_gender: String(form.aad_gender ?? ''),
+        aad_address: String(form.aad_address ?? ''),
+        aad_state: String(form.aad_state ?? ''),
+        aad_district: String(form.aad_district ?? ''),
+        aad_pincode: String(form.aad_pincode ?? ''),
       },
     });
   } catch (err) {

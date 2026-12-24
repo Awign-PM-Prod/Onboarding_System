@@ -38,6 +38,7 @@ import {
   isPlApproved,
   isUuid,
   matchesStatusFilter,
+  parseEmployeeDumpBody,
   parseEmployeeDumpQuery
 } from '../utils/employeeDump.js';
 import { buildMasterReportCsv, buildMasterReportRow } from '../utils/masterReport.js';
@@ -63,10 +64,12 @@ import {
   removeClientsFromPayrollLead
 } from '../utils/clientPayrollLeads.js';
 import {
+  NOT_ALLOCATED_ERROR,
   describeAllocationChange,
   payrollLeadNames,
   planAllocationChange
 } from '../utils/payrollLeadAllocationCore.js';
+import { leadClientScope } from '../utils/roleAccess.js';
 import {
   getRequestRouting,
   listDojExtendRequests,
@@ -446,11 +449,28 @@ router.get('/clients/:id/employees', async (req, res, next) => {
   }
 });
 
-// GET /api/super-admin/master-report?client_id=
+/** Clients a Super Admin (all) or Payroll Lead (allocated) may download from; sends 403 and returns undefined otherwise. */
+async function reportClientScope(req, res, clientId) {
+  const scope = await leadClientScope({ id: req.user.id, role: req.user.role });
+  if (scope && scope.length === 0) {
+    res.status(403).json({ error: 'No clients are allocated to you yet. Ask a Super Admin to allocate clients.' });
+    return undefined;
+  }
+  if (scope && clientId && !scope.includes(clientId)) {
+    res.status(403).json({ error: NOT_ALLOCATED_ERROR });
+    return undefined;
+  }
+  return scope;
+}
+
+// GET /api/super-admin/master-report?client_id=  (also /api/reports/master-report for Payroll Leads)
 // Every employee regardless of PM / PL approval: the original columns plus the 33 Employee Dump columns.
-router.get('/master-report', async (req, res, next) => {
+// A Payroll Lead gets only their allocated clients.
+export async function masterReportHandler(req, res, next) {
   try {
     const filterClientId = String(req.query.client_id ?? '').trim() || null;
+    const scope = await reportClientScope(req, res, filterClientId);
+    if (scope === undefined) return;
 
     const clients = await fetchAllRows(() => {
       let q = supabaseAdmin
@@ -460,6 +480,7 @@ router.get('/master-report', async (req, res, next) => {
         )
         .order('id', { ascending: true });
       if (filterClientId) q = q.eq('id', filterClientId);
+      else if (scope) q = q.in('id', scope);
       return q;
     });
     const leadsByClient = await fetchPayrollLeadsByClientIds(clients.map((c) => c.id));
@@ -473,7 +494,8 @@ router.get('/master-report', async (req, res, next) => {
         .select(`${EMPLOYEE_DUMP_EMPLOYEE_COLUMNS}, emp_code, pay_type, ctc_type, ctc_value`)
         .order('created_at', { ascending: false })
         .order('id', { ascending: true });
-      return filterClientId ? q.eq('client_id', filterClientId) : q.not('client_id', 'is', null);
+      if (filterClientId) return q.eq('client_id', filterClientId);
+      return scope ? q.in('client_id', scope) : q.not('client_id', 'is', null);
     });
     const employeeIds = employees.map((e) => e.id);
 
@@ -491,7 +513,7 @@ router.get('/master-report', async (req, res, next) => {
         (ids) =>
           supabaseAdmin
             .from('employee_project_assignments')
-            .select('id, employee_id, client_id, assigned_at, left_at')
+            .select('id, employee_id, client_id, assigned_at, left_at, emp_code')
             .in('employee_id', ids)
             .order('id', { ascending: true }),
         employeeIds
@@ -527,58 +549,121 @@ router.get('/master-report', async (req, res, next) => {
   } catch (err) {
     next(err);
   }
-});
+}
+
+router.get('/master-report', masterReportHandler);
 
 const EMPLOYEE_DUMP_EMPLOYEE_COLUMNS =
   'id, client_id, name, mobile, email, state, region, designation, date_of_joining, joining_status, joining_actual_date, onboarding_status, payroll_pf_uan_number';
 
-// GET /api/super-admin/employee-dump?client_id=&status=&format=count|csv
-// PL-approved employees only (PM APPROVED + PAYROLL_APPROVED), 33 columns from the Employee Dump template.
-router.get('/employee-dump', async (req, res, next) => {
+/**
+ * PL-approved employees of the chosen clients ([] = every client) matching the status filter,
+ * optionally narrowed to employeeIds. Returns { clientMap, selected, formMap }.
+ */
+async function loadEmployeeDumpSelection({ clientIds, employeeIds, status, formColumns }) {
+  const clients = await fetchAllRows(() => {
+    let q = supabaseAdmin
+      .from('clients')
+      .select('id, contract_code, client_name, state, contract_end_date')
+      .order('id', { ascending: true });
+    if (clientIds.length) q = q.in('id', clientIds);
+    return q;
+  });
+  const clientMap = new Map(clients.map((c) => [c.id, c]));
+
+  let employees = await fetchAllRowsByIds(
+    (ids) =>
+      supabaseAdmin
+        .from('employees')
+        .select(`${EMPLOYEE_DUMP_EMPLOYEE_COLUMNS}, emp_code`)
+        .in('client_id', ids)
+        .neq('onboarding_status', 'AVAILABLE')
+        .order('id', { ascending: true }),
+    [...clientMap.keys()]
+  );
+  if (employeeIds) {
+    const wanted = new Set(employeeIds);
+    employees = employees.filter((e) => wanted.has(e.id));
+  }
+
+  // Approval filter runs in SQL so large dumps only pull approved forms.
+  const forms = await fetchAllRowsByIds(
+    (ids) =>
+      supabaseAdmin
+        .from('job_app_form')
+        .select(formColumns)
+        .in('employee_id', ids)
+        .eq('review_status', 'APPROVED')
+        .eq('payroll_review_status', 'PAYROLL_APPROVED')
+        .order('employee_id', { ascending: true }),
+    employees.map((e) => e.id)
+  );
+  const formMap = new Map(forms.map((f) => [f.employee_id, f]));
+  const selected = employees.filter((e) => isPlApproved(formMap.get(e.id)) && matchesStatusFilter(e, status));
+  return { clientMap, selected, formMap };
+}
+
+// GET /api/super-admin/employee-dump/employees?client_ids=a,b&status=
+// The employees a dump with these filters would contain, for the "pick employees" list.
+router.get('/employee-dump/employees', async (req, res, next) => {
   try {
-    const parsed = parseEmployeeDumpQuery(req.query);
-    if (parsed.error) return res.status(400).json({ error: parsed.error });
-    const { clientId: filterClientId, status, wantCount } = parsed;
-
-    const clients = await fetchAllRows(() => {
-      let q = supabaseAdmin
-        .from('clients')
-        .select('id, contract_code, client_name, state, contract_end_date')
-        .order('id', { ascending: true });
-      if (filterClientId) q = q.eq('id', filterClientId);
-      return q;
+    const parsed = parseEmployeeDumpBody({
+      client_ids: String(req.query.client_ids ?? '').split(',').map((s) => s.trim()).filter(Boolean),
+      status: req.query.status ?? ''
     });
-    const clientMap = new Map(clients.map((c) => [c.id, c]));
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    const { clientMap, selected } = await loadEmployeeDumpSelection({
+      ...parsed,
+      formColumns: 'employee_id, review_status, payroll_review_status'
+    });
+    const rows = selected
+      .map((e) => ({
+        id: e.id,
+        name: e.name ?? '',
+        mobile: e.mobile ?? '',
+        emp_code: e.emp_code ?? '',
+        client_id: e.client_id,
+        client_name: clientMap.get(e.client_id)?.client_name ?? ''
+      }))
+      .sort((a, b) => a.client_name.localeCompare(b.client_name) || a.name.localeCompare(b.name));
+    return res.json({ employees: rows });
+  } catch (err) {
+    next(err);
+  }
+});
 
-    const employees = await fetchAllRowsByIds(
-      (ids) =>
-        supabaseAdmin
-          .from('employees')
-          .select(EMPLOYEE_DUMP_EMPLOYEE_COLUMNS)
-          .in('client_id', ids)
-          .neq('onboarding_status', 'AVAILABLE')
-          .order('id', { ascending: true }),
-      [...clientMap.keys()]
-    );
+// GET  /api/super-admin/employee-dump?client_id=&status=&format=count|csv
+// POST /api/super-admin/employee-dump { client_ids, employee_ids?, status, format }
+// PL-approved employees only (PM APPROVED + PAYROLL_APPROVED): the Employee Dump template columns + Employee ID.
+router.get('/employee-dump', async (req, res, next) => {
+  const parsed = parseEmployeeDumpQuery(req.query);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  return sendEmployeeDump(req, res, next, {
+    clientIds: parsed.clientId ? [parsed.clientId] : [],
+    employeeIds: null,
+    status: parsed.status,
+    wantCount: parsed.wantCount
+  });
+});
 
-    // Approval filter runs in SQL so large dumps only pull approved forms;
+router.post('/employee-dump', async (req, res, next) => {
+  const parsed = parseEmployeeDumpBody(req.body);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  return sendEmployeeDump(req, res, next, parsed);
+});
+
+async function sendEmployeeDump(req, res, next, { clientIds, employeeIds, status, wantCount }) {
+  try {
+    const filterClientId = clientIds.length === 1 ? clientIds[0] : null;
     // count mode needs no PII, so it fetches only the status columns.
-    const forms = await fetchAllRowsByIds(
-      (ids) =>
-        supabaseAdmin
-          .from('job_app_form')
-          .select(wantCount ? 'employee_id, review_status, payroll_review_status' : EMPLOYEE_DUMP_FORM_COLUMNS.join(', '))
-          .in('employee_id', ids)
-          .eq('review_status', 'APPROVED')
-          .eq('payroll_review_status', 'PAYROLL_APPROVED')
-          .order('employee_id', { ascending: true }),
-      employees.map((e) => e.id)
-    );
-    const formMap = new Map(forms.map((f) => [f.employee_id, f]));
-
-    const selected = employees.filter(
-      (e) => isPlApproved(formMap.get(e.id)) && matchesStatusFilter(e, status)
-    );
+    const { clientMap, selected, formMap } = await loadEmployeeDumpSelection({
+      clientIds,
+      employeeIds,
+      status,
+      formColumns: wantCount
+        ? 'employee_id, review_status, payroll_review_status'
+        : EMPLOYEE_DUMP_FORM_COLUMNS.join(', ')
+    });
 
     if (wantCount) return res.json({ count: selected.length });
 
@@ -586,7 +671,7 @@ router.get('/employee-dump', async (req, res, next) => {
       (ids) =>
         supabaseAdmin
           .from('employee_project_assignments')
-          .select('id, employee_id, client_id, assigned_at, left_at')
+          .select('id, employee_id, client_id, assigned_at, left_at, emp_code')
           .in('employee_id', ids)
           .order('id', { ascending: true }),
       selected.map((e) => e.id)
@@ -612,7 +697,12 @@ router.get('/employee-dump', async (req, res, next) => {
       entityType: 'employees',
       clientId: filterClientId,
       summary: `Downloaded employee dump (${rows.length} rows)`,
-      metadata: { status, row_count: rows.length }
+      metadata: {
+        status,
+        row_count: rows.length,
+        client_count: clientIds.length || null,
+        picked_employees: employeeIds ? employeeIds.length : null
+      }
     });
 
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -621,7 +711,7 @@ router.get('/employee-dump', async (req, res, next) => {
   } catch (err) {
     next(err);
   }
-});
+}
 
 // Per-file storage limit. Kept well under the load balancer's 60s idle timeout (AWS ALB default),
 // which would otherwise drop the whole download if one file hung with no bytes sent.
@@ -629,12 +719,16 @@ const KYC_FILE_TIMEOUT_MS = 30_000;
 // Files fetched from storage at once; ~3–5x faster than one at a time, memory ≈ this many files.
 const KYC_FETCH_CONCURRENCY = 5;
 
-// GET /api/super-admin/clients/:id/kyc-zip
+// GET /api/super-admin/clients/:id/kyc-zip?employee_id=  (also /api/reports/clients/:id/kyc-zip for Payroll Leads)
 // Zip of PL-approved employees' uploaded onboarding documents + signed offer letters, one folder per employee.
-router.get('/clients/:id/kyc-zip', async (req, res, next) => {
+// With employee_id: that one PL-approved employee only.
+export async function kycZipHandler(req, res, next) {
   const clientId = String(req.params.id ?? '').trim();
+  const employeeId = String(req.query.employee_id ?? '').trim() || null;
   try {
     if (!isUuid(clientId)) return res.status(400).json({ error: 'Invalid client id.' });
+    if (employeeId && !isUuid(employeeId)) return res.status(400).json({ error: 'Invalid employee id.' });
+    if ((await reportClientScope(req, res, clientId)) === undefined) return;
 
     const { data: client, error: cErr } = await supabaseAdmin
       .from('clients')
@@ -644,14 +738,16 @@ router.get('/clients/:id/kyc-zip', async (req, res, next) => {
     if (cErr) throw cErr;
     if (!client) return res.status(404).json({ error: 'Client not found.' });
 
-    const employees = await fetchAllRows(() =>
-      supabaseAdmin
+    const employees = await fetchAllRows(() => {
+      let q = supabaseAdmin
         .from('employees')
-        .select('id, name, mobile, onboarding_status')
+        .select('id, name, mobile, emp_code, onboarding_status')
         .eq('client_id', clientId)
         .neq('onboarding_status', 'AVAILABLE')
-        .order('id', { ascending: true })
-    );
+        .order('id', { ascending: true });
+      if (employeeId) q = q.eq('id', employeeId);
+      return q;
+    });
 
     const docColumns = KYC_DOCUMENT_FIELDS.map((d) => d.field);
     const forms = await fetchAllRowsByIds(
@@ -670,7 +766,28 @@ router.get('/clients/:id/kyc-zip', async (req, res, next) => {
       .filter((e) => isPlApproved(formMap.get(e.id)))
       .sort((a, b) => String(a.name ?? '').localeCompare(String(b.name ?? '')));
     if (approved.length === 0) {
-      return res.status(404).json({ error: 'No PL-approved employees for this client.' });
+      return res.status(404).json({
+        error: employeeId
+          ? 'This employee is not PL-approved yet, so there is no KYC to download.'
+          : 'No PL-approved employees for this client.'
+      });
+    }
+
+    // Exit clears employees.emp_code; use the Employee ID kept on their assignment for the folder name.
+    const withoutCode = approved.filter((e) => !String(e.emp_code ?? '').trim()).map((e) => e.id);
+    if (withoutCode.length) {
+      const snapshots = await fetchAllRowsByIds(
+        (ids) =>
+          supabaseAdmin
+            .from('employee_project_assignments')
+            .select('id, employee_id, emp_code')
+            .in('employee_id', ids)
+            .eq('client_id', clientId)
+            .order('id', { ascending: true }),
+        withoutCode
+      );
+      const codeById = new Map(snapshots.filter((s) => s.emp_code).map((s) => [s.employee_id, s.emp_code]));
+      for (const e of approved) if (!String(e.emp_code ?? '').trim() && codeById.has(e.id)) e.emp_code = codeById.get(e.id);
     }
 
     const letters = await fetchAllRowsByIds(
@@ -708,7 +825,11 @@ router.get('/clients/:id/kyc-zip', async (req, res, next) => {
     };
 
     res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', kycZipContentDisposition(client.client_name));
+    const single = employeeId ? approved[0] : null;
+    res.setHeader(
+      'Content-Disposition',
+      kycZipContentDisposition(single ? [single.name, single.emp_code].filter(Boolean).join('_') : client.client_name)
+    );
     // Resolves on drain, or fails fast if the browser went away (drain would never fire).
     const drainWaiter = createDrainWaiter(res);
     let result;
@@ -730,7 +851,9 @@ router.get('/clients/:id/kyc-zip', async (req, res, next) => {
       entityType: 'clients',
       entityId: clientId,
       clientId,
-      summary: `Downloaded KYC zip for ${client.client_name} (${approved.length} employees)`,
+      summary: single
+        ? `Downloaded KYC zip for ${single.name || 'employee'} (${client.client_name})`
+        : `Downloaded KYC zip for ${client.client_name} (${approved.length} employees)`,
       metadata: { employee_count: approved.length, file_count: result.fileCount, missing_count: result.missing.length }
     });
   } catch (err) {
@@ -741,7 +864,9 @@ router.get('/clients/:id/kyc-zip', async (req, res, next) => {
     }
     next(err);
   }
-});
+}
+
+router.get('/clients/:id/kyc-zip', kycZipHandler);
 
 // GET /api/super-admin/activity
 router.get('/activity', async (req, res, next) => {

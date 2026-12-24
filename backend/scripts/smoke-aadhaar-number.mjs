@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import {
+  AADHAAR_LAST4_MISMATCH,
   aadhaarEditError,
   checkAadhaarNumber,
+  digilockerNumberDecision,
   hasAadhaarNumber,
   last4FromProviderUid
 } from '../src/utils/aadhaarNumber.js';
@@ -65,4 +67,27 @@ check('aadhaarEditError: submitted forms only; locked once approved with a numbe
   );
   // Approved earlier without a number: it can still be filled in.
   assert.equal(aadhaarEditError({ submission_status: 'Submitted', payroll_review_status: 'PAYROLL_APPROVED' }), null);
+});
+
+check('digilockerNumberDecision: typed number vs DigiLocker last 4', () => {
+  assert.equal(AADHAAR_LAST4_MISMATCH, 'AADHAAR_LAST4_MISMATCH');
+  assert.equal(digilockerNumberDecision(VALID, '7058'), 'match');
+  assert.equal(digilockerNumberDecision(VALID, '9999'), 'mismatch');
+  assert.equal(digilockerNumberDecision(VALID, null), 'no_last4');
+  assert.equal(digilockerNumberDecision(null, '7058'), 'no_number');
+  assert.equal(digilockerNumberDecision('', '7058'), 'no_number');
+  assert.equal(digilockerNumberDecision('XXXXXXXX7058', '7058'), 'no_number');
+});
+
+const { confirmNumberError } = await import('../src/utils/aadhaarNumber.js');
+
+check('confirmNumberError: only right after a DigiLocker mismatch, on an editable form', () => {
+  const mismatch = { aadhaar_verified: false, aadhaar_number: null, aad_name: 'Ravi', aad_last4: '7058' };
+  assert.equal(confirmNumberError(mismatch, null), null);
+  assert.match(confirmNumberError({ ...mismatch, aadhaar_verified: true }, null), /DigiLocker/);
+  assert.match(confirmNumberError({ ...mismatch, aadhaar_number: VALID }, null), /DigiLocker/);
+  assert.match(confirmNumberError({ ...mismatch, aad_name: null }, null), /DigiLocker/);
+  assert.match(confirmNumberError({ ...mismatch, aad_last4: null }, null), /DigiLocker/);
+  assert.equal(confirmNumberError(mismatch, 'Application is approved and cannot be edited.'), 'Application is approved and cannot be edited.');
+  assert.match(confirmNumberError(null, null), /DigiLocker/);
 });

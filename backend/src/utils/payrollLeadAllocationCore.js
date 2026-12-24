@@ -1,8 +1,7 @@
 /**
  * Payroll Lead allocation rules — pure functions only (data access is in clientPayrollLeads.js).
  *
- * Every Payroll Lead can view every client. Only the leads allocated to a client (and Super Admin)
- * can approve / reject its requests or lock / unlock its attendance.
+ * A Payroll Lead sees and works on only the clients allocated to them; Super Admin sees every client.
  */
 
 export const NOT_ALLOCATED_ERROR =
@@ -14,6 +13,13 @@ export function canActAsLead(user, allocatedLeadIds) {
   if (!user) return false;
   if (user.role === 'SUPER_ADMIN') return true;
   return user.role === 'PAYROLL_LEAD' && (allocatedLeadIds ?? []).includes(user.id);
+}
+
+/** Client ids a user may open as a lead: null = every client (Super Admin), [] = none. */
+export function leadScopeForUser(user, allocatedClientIds) {
+  if (user?.role === 'SUPER_ADMIN') return null;
+  if (user?.role === 'PAYROLL_LEAD') return [...(allocatedClientIds ?? [])];
+  return [];
 }
 
 /** Reduce requested client ids to the ones that actually change. */

@@ -69,7 +69,7 @@ export default function SuperAdminClientDetailPage() {
   const handleDownload = async () => {
     setDownloading(true);
     try {
-      const blob = await api.downloadSuperAdminMasterReport(id);
+      const blob = await api.downloadMasterReport(id);
       const safeName = (client?.client_name || 'client').replace(/[^\w\-]+/g, '_').slice(0, 40);
       downloadBlob(blob, `master-report-${safeName}.csv`);
     } catch (err) {

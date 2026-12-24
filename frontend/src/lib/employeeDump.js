@@ -35,3 +35,29 @@ export function visibleDumpErrors({ filterKey, clientsError, countResult, downlo
   ];
   return messages.filter(Boolean);
 }
+
+/** Picker search: name, mobile or Employee ID contains the query (case-insensitive). */
+export function dumpEmployeeMatches(employee, query) {
+  const q = String(query ?? '').trim().toLowerCase();
+  if (!q) return true;
+  return [employee?.name, employee?.mobile, employee?.emp_code]
+    .map((v) => String(v ?? '').toLowerCase())
+    .some((v) => v.includes(q));
+}
+
+/** Tick every id in `ids`, or untick them all when they are all ticked already. */
+export function toggleIds(selected, ids) {
+  const next = new Set(selected);
+  const allIn = ids.length > 0 && ids.every((id) => next.has(id));
+  for (const id of ids) {
+    if (allIn) next.delete(id);
+    else next.add(id);
+  }
+  return next;
+}
+
+/** employee_ids for the dump request: null when everyone listed is ticked (no need to send the list). */
+export function dumpRequestEmployeeIds(employees, selected) {
+  if (employees.length > 0 && employees.every((e) => selected.has(e.id))) return null;
+  return employees.filter((e) => selected.has(e.id)).map((e) => e.id);
+}

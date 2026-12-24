@@ -9,7 +9,8 @@ import {
   formatDumpDate,
   buildEmployeeDumpRow,
   buildEmployeeDumpCsv,
-  parseEmployeeDumpQuery
+  parseEmployeeDumpQuery,
+  parseEmployeeDumpBody
 } from '../src/utils/employeeDump.js';
 
 function check(name, fn) {
@@ -17,10 +18,12 @@ function check(name, fn) {
   console.log(`ok - ${name}`);
 }
 
-check('headers: 33 columns in template order', () => {
-  assert.equal(EMPLOYEE_DUMP_HEADERS.length, 33);
+check('headers: 33 template columns plus Employee ID after Client Name', () => {
+  assert.equal(EMPLOYEE_DUMP_HEADERS.length, 34);
   assert.equal(EMPLOYEE_DUMP_HEADERS[0], 'Client Contract Code');
-  assert.equal(EMPLOYEE_DUMP_HEADERS[32], 'Employment type');
+  assert.equal(EMPLOYEE_DUMP_HEADERS[4], 'Client Name');
+  assert.equal(EMPLOYEE_DUMP_HEADERS[5], 'Employee ID');
+  assert.equal(EMPLOYEE_DUMP_HEADERS[33], 'Employment type');
 });
 
 check('status filters', () => {
@@ -222,6 +225,39 @@ check('parseEmployeeDumpQuery: rejects bad input with a message', () => {
   assert.deepEqual(parseEmployeeDumpQuery({ client_id: 'not-a-uuid' }), { error: 'Invalid client_id.' });
   assert.deepEqual(parseEmployeeDumpQuery({ client_id: [UUID, UUID] }), { error: 'Invalid client_id.' });
   assert.deepEqual(parseEmployeeDumpQuery({ status: ['joined', 'exited'] }), { error: 'Invalid status filter.' });
+});
+
+
+check('Employee ID: current code, else the code saved when they exited', () => {
+  assert.equal(buildEmployeeDumpRow({ employee: { emp_code: 'E9' }, client: {}, form: {}, assignment: null })['Employee ID'], 'E9');
+  assert.equal(
+    buildEmployeeDumpRow({ employee: { emp_code: null }, client: {}, form: {}, assignment: { emp_code: 'OLD7' } })['Employee ID'],
+    'OLD7'
+  );
+  assert.equal(buildEmployeeDumpRow({ employee: {}, client: {}, form: {}, assignment: null })['Employee ID'], '');
+});
+
+check('parseEmployeeDumpBody: clients, optional ticked employees', () => {
+  const U2 = '22222222-2222-4222-8222-222222222222';
+  assert.deepEqual(parseEmployeeDumpBody({ client_ids: [UUID], status: 'joined', format: 'count' }), {
+    clientIds: [UUID],
+    employeeIds: null,
+    status: 'joined',
+    wantCount: true
+  });
+  assert.deepEqual(parseEmployeeDumpBody({ client_ids: [UUID, U2], employee_ids: [U2] }), {
+    clientIds: [UUID, U2],
+    employeeIds: [U2],
+    status: '',
+    wantCount: false
+  });
+  assert.deepEqual(parseEmployeeDumpBody({}), { clientIds: [], employeeIds: null, status: '', wantCount: false });
+  assert.deepEqual(parseEmployeeDumpBody({ client_ids: ['nope'] }), { error: 'Invalid client id.' });
+  assert.deepEqual(parseEmployeeDumpBody({ client_ids: [UUID], employee_ids: ['x'] }), { error: 'Invalid employee id.' });
+  assert.deepEqual(parseEmployeeDumpBody({ client_ids: [UUID], employee_ids: [] }), {
+    error: 'Select at least one employee.'
+  });
+  assert.deepEqual(parseEmployeeDumpBody({ status: 'bogus' }), { error: 'Invalid status filter.' });
 });
 
 console.log('employee-dump smoke: all passed');

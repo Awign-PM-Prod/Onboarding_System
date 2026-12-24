@@ -5,6 +5,7 @@ import EmployeeTable from '../components/EmployeeTable';
 import EmployeeFormResponseModal from '../components/EmployeeFormResponseModal';
 import AddEmployeeModal from '../components/AddEmployeeModal';
 import BulkUploadModal from '../components/BulkUploadModal';
+import BulkEmployeeUpdateModal from '../components/BulkEmployeeUpdateModal';
 import RoleDetailsModal from '../components/RoleDetailsModal';
 import SalaryEditModal from '../components/SalaryEditModal';
 import PmClientDashboard from '../components/PmClientDashboard';
@@ -143,6 +144,7 @@ export default function PmClientDetail() {
   const activeTab = PM_TAB_SEGMENT_TO_KEY[tabSegment] ?? 'client_dashboard';
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [toast, setToast] = useState(null);
+  const [bulkUpdateOpen, setBulkUpdateOpen] = useState(false);
   const [ctaLoading, setCtaLoading] = useState(false);
   const [resendingEmployeeId, setResendingEmployeeId] = useState(null);
   const [roleDetailsLoading, setRoleDetailsLoading] = useState(false);
@@ -2402,6 +2404,22 @@ export default function PmClientDetail() {
               </button>
             </div>
           </div>
+        )}
+
+        {activeTab === 'pl_reviewed' && (
+          <div className="mb-3 flex justify-end">
+            <button type="button" onClick={() => setBulkUpdateOpen(true)} className="rounded-md border border-indigo-300 bg-white px-4 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-50">
+              Bulk update Employee ID / LWD
+            </button>
+          </div>
+        )}
+        {bulkUpdateOpen && (
+          <BulkEmployeeUpdateModal
+            clientId={id}
+            clientName={client?.client_name}
+            onClose={() => setBulkUpdateOpen(false)}
+            onDone={() => loadAll()}
+          />
         )}
 
         {activeTab === 'pl_reviewed' && (

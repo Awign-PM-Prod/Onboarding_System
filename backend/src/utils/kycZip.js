@@ -50,6 +50,9 @@ export function sanitizePathPart(value) {
  */
 export function kycFolderName(employee) {
   const name = sanitizePathPart(employee?.name) || 'employee';
+  // "<name>_<Employee ID>" when the employee has one.
+  const code = sanitizePathPart(employee?.emp_code);
+  if (/[\p{L}\p{N}]/u.test(code)) return `${name}_${code}`;
   const mobile = sanitizePathPart(employee?.mobile);
   const unique = (/[\p{L}\p{N}]/u.test(mobile) ? mobile : '') || sanitizePathPart(employee?.id) || 'unknown';
   return `${name}_${unique}`;

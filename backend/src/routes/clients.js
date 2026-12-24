@@ -31,7 +31,7 @@ import {
   normalizedDesignationRows,
   parseClientCushion
 } from '../utils/wageConfig.js';
-import { canAccessClientAsLead, isSuperAdminRole, loadUserRole } from '../utils/roleAccess.js';
+import { canAccessClientAsLead, isSuperAdminRole, leadClientScope, loadUserRole } from '../utils/roleAccess.js';
 import { fetchAllRowsByIds, fetchDashboardEmployees } from '../utils/supabasePaginate.js';
 import { CLIENT_TYPES, normalizeClientType } from '../utils/clientType.js';
 import {
@@ -68,7 +68,7 @@ async function assertLeadClientAccess(req, clientId, { select = 'id, created_by'
     .eq('id', clientId)
     .maybeSingle();
   if (error) throw error;
-  if (!existing || !canAccessClientAsLead(user, existing)) {
+  if (!existing || !(await canAccessClientAsLead(user, existing.id))) {
     return { ok: false, status: 404, error: 'Client not found' };
   }
   return { ok: true, client: existing, user };
@@ -499,12 +499,16 @@ router.get('/', async (req, res, next) => {
     }
     req.user.role = user.role;
 
+    // A Payroll Lead sees only the clients allocated to them.
+    const scope = await leadClientScope(user);
+    if (scope && scope.length === 0) return res.json([]);
     let listQuery = supabaseAdmin
       .from('clients')
       .select(
         '*, program_manager:program_manager_id(id, name, email), approver_pm:approver_pm_id(id, name, email)'
       )
       .order('created_at', { ascending: false });
+    if (scope) listQuery = listQuery.in('id', scope);
     const { data: clients, error } = await listQuery;
     if (error) throw error;
 

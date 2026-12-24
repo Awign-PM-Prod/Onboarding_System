@@ -4,6 +4,7 @@ import { Z_MODAL_NESTED } from '../lib/zIndex';
 import { isNonComplianceClient, isStatutoryOnboardingField } from '../lib/clientType';
 import KycVerificationBadge from './KycVerificationBadge';
 import AadhaarNumberPanel from './AadhaarNumberPanel';
+import ZoomableImage from './ZoomableImage';
 import { canEditAadhaarNumber, hasAadhaarNumber } from '../lib/aadhaarNumber';
 import { kycVerificationType } from '../lib/kycVerification';
 
@@ -1007,13 +1008,11 @@ export default function EmployeeFormResponseModal({
                         </svg>
                       </a>
                       {previewKindForUrl(activeDocumentTab.url) === 'image' && (
-                        <div className="flex min-h-full items-start justify-center">
-                          <img
-                            src={activeDocumentTab.url}
-                            alt={activeDocumentTab.label}
-                            className="h-auto max-w-full rounded"
-                          />
-                        </div>
+                        <ZoomableImage
+                          key={activeDocumentTab.url}
+                          src={activeDocumentTab.url}
+                          alt={activeDocumentTab.label}
+                        />
                       )}
                       {previewKindForUrl(activeDocumentTab.url) === 'pdf' && (
                         <iframe

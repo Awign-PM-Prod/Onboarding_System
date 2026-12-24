@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { supabaseAdmin } from '../supabase.js';
-import { isSuperAdminRole, loadUserRole } from '../utils/roleAccess.js';
+import { isSuperAdminRole, leadClientScope, loadUserRole } from '../utils/roleAccess.js';
 import { listClientIdsForProgramManager } from '../utils/clientProgramManagers.js';
 
 const router = Router();
@@ -32,9 +32,9 @@ function ilikeAny(columns, term) {
   return columns.map((col) => `${col}.ilike.%${term}%`).join(',');
 }
 
-/** null = unrestricted (PL / Super Admin); array = only these client ids (PM). */
+/** null = unrestricted (Super Admin); array = only these client ids (allocated PL, PM). */
 async function resolveClientScope(user) {
-  if (isSuperAdminRole(user.role) || user.role === 'PAYROLL_LEAD') return null;
+  if (isSuperAdminRole(user.role) || user.role === 'PAYROLL_LEAD') return leadClientScope(user);
   return listClientIdsForProgramManager(user.id);
 }
 

@@ -6,10 +6,31 @@ import OfferLetterCell from '../components/offerLetter/OfferLetterCell';
 import SearchEmployeeFilterBanner from '../components/SearchEmployeeFilterBanner';
 import { useSearchEmployeeFilter } from '../hooks/useSearchEmployeeFilter';
 import { isViewOnlyForLead } from '../lib/payrollLeadAllocation';
+import { kycDownloadErrorMessage, kycZipFilename } from '../lib/kycZip';
+import BulkEmployeeUpdateModal from '../components/BulkEmployeeUpdateModal';
 import {
   employeeStatusBadgeClass,
   resolveEmployeeStatusLabel,
 } from '../lib/employeeStatusBadge';
+
+function IconDownload({ className }) {
+  return (
+    <svg className={className} fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" aria-hidden>
+      <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3" />
+    </svg>
+  );
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
 
 function IconEye({ className }) {
   return (
@@ -51,6 +72,9 @@ export default function PayrollClientFinalApprovedEmployeesPage() {
   const [clients, setClients] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [kycDownloadingId, setKycDownloadingId] = useState(null);
+  const [kycError, setKycError] = useState('');
+  const [bulkUpdateOpen, setBulkUpdateOpen] = useState(false);
   const [responseModalOpen, setResponseModalOpen] = useState(false);
   const [responseModalEmployee, setResponseModalEmployee] = useState(null);
   const [responseModalForm, setResponseModalForm] = useState(null);
@@ -110,6 +134,19 @@ export default function PayrollClientFinalApprovedEmployeesPage() {
     setResponseModalError('');
     setResponseModalLoading(false);
     setResponseDecisionLoading(false);
+  };
+
+  const downloadEmployeeKyc = async (row) => {
+    setKycDownloadingId(row.id);
+    setKycError('');
+    try {
+      const blob = await api.downloadClientKycZip(id, row.id);
+      downloadBlob(blob, kycZipFilename([row.name, row.emp_code].filter(Boolean).join('_')));
+    } catch (err) {
+      setKycError(kycDownloadErrorMessage(err));
+    } finally {
+      setKycDownloadingId(null);
+    }
   };
 
   const openResponseModal = async (row) => {
@@ -184,7 +221,7 @@ export default function PayrollClientFinalApprovedEmployeesPage() {
           {toast}
         </div>
       )}
-      <div className="mb-6">
+      <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
         <div>
           <h1 className="text-2xl font-semibold text-slate-900">Approved Employees</h1>
           <p className="mt-1 text-sm text-slate-500">
@@ -192,7 +229,18 @@ export default function PayrollClientFinalApprovedEmployeesPage() {
             to re-verify, mark fields incorrect, or reject for correction.
           </p>
         </div>
+        <button type="button" onClick={() => setBulkUpdateOpen(true)} className="rounded-md border border-indigo-300 bg-white px-4 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-50">
+          Bulk update Employee ID / LWD
+        </button>
       </div>
+      {bulkUpdateOpen && (
+        <BulkEmployeeUpdateModal
+          clientId={id}
+          clientName={client?.client_name}
+          onClose={() => setBulkUpdateOpen(false)}
+          onDone={() => refreshEmployees()}
+        />
+      )}
 
       {searchEmployeeId && !loading && !error && (
         <SearchEmployeeFilterBanner
@@ -217,6 +265,10 @@ export default function PayrollClientFinalApprovedEmployeesPage() {
         </div>
       )}
 
+      {kycError && (
+        <div className="mb-3 rounded-xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{kycError}</div>
+      )}
+
       {!loading && !error && approvedRows.length > 0 && (
         <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
           <table className="min-w-full text-sm">
@@ -229,6 +281,7 @@ export default function PayrollClientFinalApprovedEmployeesPage() {
                 <th className="px-4 py-2 text-left font-medium">PL Status</th>
                 <th className="px-4 py-2 text-left font-medium">Joining Status</th>
                 <th className="px-4 py-2 text-left font-medium">Offer Letter</th>
+                <th className="w-14 px-3 py-2 text-center font-medium">KYC</th>
                 <th className="w-14 px-3 py-2 text-center font-medium">View</th>
               </tr>
             </thead>
@@ -256,6 +309,18 @@ export default function PayrollClientFinalApprovedEmployeesPage() {
                   <td className="px-4 py-3 text-slate-700">{joiningStatusLabel(row)}</td>
                   <td className="px-4 py-3">
                     <OfferLetterCell row={row} clientId={id} onChanged={refreshEmployees} />
+                  </td>
+                  <td className="px-2 py-3 text-center">
+                    <button
+                      type="button"
+                      onClick={() => downloadEmployeeKyc(row)}
+                      disabled={kycDownloadingId === row.id}
+                      className="inline-flex rounded-lg p-2 text-slate-600 hover:bg-indigo-50 hover:text-indigo-700 disabled:opacity-60"
+                      title="Download KYC documents"
+                      aria-label={`Download KYC documents for ${row.name}`}
+                    >
+                      <IconDownload className={`h-5 w-5 ${kycDownloadingId === row.id ? 'animate-pulse' : ''}`} />
+                    </button>
                   </td>
                   <td className="px-2 py-3 text-center">
                     <button

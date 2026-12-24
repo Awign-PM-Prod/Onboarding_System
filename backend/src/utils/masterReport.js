@@ -29,7 +29,9 @@ const BASE_HEADERS = [
   'joining_status'
 ];
 
-export const MASTER_REPORT_HEADERS = [...BASE_HEADERS, ...EMPLOYEE_DUMP_HEADERS];
+// emp_code is already a base column, so the dump's Employee ID is not repeated.
+const DUMP_HEADERS_IN_REPORT = EMPLOYEE_DUMP_HEADERS.filter((h) => h !== 'Employee ID');
+export const MASTER_REPORT_HEADERS = [...BASE_HEADERS, ...DUMP_HEADERS_IN_REPORT];
 
 export function buildMasterReportRow({ employee, client, form, assignment }) {
   const row = {
@@ -38,7 +40,8 @@ export function buildMasterReportRow({ employee, client, form, assignment }) {
     client_state: client?.state ?? '',
     payroll_lead: client?.payroll_lead_name ?? '',
     program_manager: client?.program_manager?.name ?? '',
-    emp_code: employee.emp_code ?? '',
+    // Exit clears employees.emp_code; the closed assignment keeps a copy.
+    emp_code: employee.emp_code || assignment?.emp_code || '',
     employee_name: employee.name ?? '',
     mobile: employee.mobile ?? '',
     email: employee.email ?? '',
@@ -72,7 +75,7 @@ export function buildMasterReportCsv(rows) {
     lines.push(
       [
         ...BASE_HEADERS.map((h) => plainCsvCell(row[h])),
-        ...EMPLOYEE_DUMP_HEADERS.map((h) => excelSafeCsvCell(row[h]))
+        ...DUMP_HEADERS_IN_REPORT.map((h) => excelSafeCsvCell(row[h]))
       ].join(',')
     );
   }

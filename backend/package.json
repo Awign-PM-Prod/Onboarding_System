@@ -27,7 +27,9 @@
     "smoke:pl-allocation": "node scripts/smoke-payroll-lead-allocation.mjs",
     "smoke:master-report": "node scripts/smoke-master-report.mjs",
     "smoke:kyc-zip": "node scripts/smoke-kyc-zip.mjs",
-    "smoke:aadhaar-name": "node scripts/smoke-aadhaar-name-sync.mjs"
+    "smoke:aadhaar-name": "node scripts/smoke-aadhaar-name-sync.mjs",
+    "smoke:pl-scope": "node scripts/smoke-pl-client-scope.mjs",
+    "smoke:bulk-employee-update": "node scripts/smoke-bulk-employee-update.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.104.0",

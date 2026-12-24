@@ -452,6 +452,22 @@ export const api = {
     fd.append('file', file);
     return uploadRequest('/api/employees/identity-numbers/import', fd);
   },
+  /** Bulk Employee ID / LWD update: header-only template, preview, apply. */
+  downloadBulkEmployeeUpdateTemplate: () => fileRequest('/api/employees/bulk-update/template'),
+  previewBulkEmployeeUpdate: (clientId, file) => {
+    const fd = new FormData();
+    fd.append('client_id', clientId);
+    fd.append('file', file);
+    return uploadRequest('/api/employees/bulk-update/preview', fd);
+  },
+  /** fingerprint: from the preview; the server refuses (409) if the plan changed since. */
+  applyBulkEmployeeUpdate: (clientId, file, fingerprint) => {
+    const fd = new FormData();
+    fd.append('client_id', clientId);
+    fd.append('fingerprint', fingerprint || '');
+    fd.append('file', file);
+    return uploadRequest('/api/employees/bulk-update/apply', fd);
+  },
   bulkUploadEmployees: (clientId, file) => {
     const fd = new FormData();
     fd.append('client_id', clientId);
@@ -525,10 +541,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ mobile, employee_id: employeeId || null, otp })
     }),
-  startAadhaarDigilocker: ({ mobile, employeeId }) =>
+  startAadhaarDigilocker: ({ mobile, employeeId, aadhaarNumber }) =>
     request('/api/public/onboarding/aadhaar/digilocker/start', {
       method: 'POST',
-      body: JSON.stringify({ mobile, employee_id: employeeId || null })
+      body: JSON.stringify({ mobile, employee_id: employeeId || null, aadhaar_number: aadhaarNumber })
+    }),
+  confirmDigilockerAadhaarNumber: ({ mobile, employeeId, aadhaarNumber }) =>
+    request('/api/public/onboarding/aadhaar/digilocker/confirm-number', {
+      method: 'POST',
+      body: JSON.stringify({ mobile, employee_id: employeeId || null, aadhaar_number: aadhaarNumber })
     }),
   completeAadhaarDigilocker: ({ mobile, employeeId, unifiedTransactionId }) =>
     request('/api/public/onboarding/aadhaar/digilocker/complete', {
@@ -698,22 +719,42 @@ export const api = {
   listSuperAdminClients: () => request('/api/super-admin/clients'),
   getSuperAdminClientEmployees: (clientId) =>
     request(`/api/super-admin/clients/${encodeURIComponent(clientId)}/employees`),
-  downloadSuperAdminMasterReport: (clientId) => {
+  /** Super Admin: every client; Payroll Lead: allocated clients only. */
+  downloadMasterReport: (clientId) => {
     const q = clientId ? `?client_id=${encodeURIComponent(clientId)}` : '';
-    return fileRequest(`/api/super-admin/master-report${q}`, {}, EMPLOYEE_DUMP_TIMEOUT_MS);
+    return fileRequest(`/api/reports/master-report${q}`, {}, EMPLOYEE_DUMP_TIMEOUT_MS);
   },
-  getEmployeeDumpCount: ({ clientId, status } = {}) => {
-    const q = new URLSearchParams({ format: 'count', status: status || '' });
-    if (clientId) q.set('client_id', clientId);
-    return request(`/api/super-admin/employee-dump?${q.toString()}`, {}, EMPLOYEE_DUMP_TIMEOUT_MS);
-  },
-  downloadEmployeeDump: ({ clientId, status } = {}) => {
+  /** PL-approved employees of the chosen clients ([] = all) for the Employee Dump picker. */
+  listEmployeeDumpEmployees: ({ clientIds = [], status } = {}) => {
     const q = new URLSearchParams({ status: status || '' });
-    if (clientId) q.set('client_id', clientId);
-    return fileRequest(`/api/super-admin/employee-dump?${q.toString()}`, {}, EMPLOYEE_DUMP_TIMEOUT_MS);
+    if (clientIds.length) q.set('client_ids', clientIds.join(','));
+    return request(`/api/super-admin/employee-dump/employees?${q.toString()}`, {}, EMPLOYEE_DUMP_TIMEOUT_MS);
   },
-  downloadClientKycZip: (clientId) =>
-    fileRequest(`/api/super-admin/clients/${encodeURIComponent(clientId)}/kyc-zip`, {}, KYC_ZIP_TIMEOUT_MS),
+  /** employeeIds null = every matching employee of the chosen clients. */
+  downloadEmployeeDump: ({ clientIds = [], employeeIds = null, status } = {}) =>
+    fileRequest(
+      '/api/super-admin/employee-dump',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_ids: clientIds,
+          ...(employeeIds ? { employee_ids: employeeIds } : {}),
+          status: status || '',
+          format: 'csv'
+        })
+      },
+      EMPLOYEE_DUMP_TIMEOUT_MS
+    ),
+  /** Whole client (PL-approved employees), or one employee when employeeId is given. */
+  downloadClientKycZip: (clientId, employeeId) => {
+    const q = employeeId ? `?employee_id=${encodeURIComponent(employeeId)}` : '';
+    return fileRequest(
+      `/api/reports/clients/${encodeURIComponent(clientId)}/kyc-zip${q}`,
+      {},
+      KYC_ZIP_TIMEOUT_MS
+    );
+  },
   listSuperAdminActivity: ({ limit = 50, cursor, client_id, action, actor_role, from, to } = {}) => {
     const q = new URLSearchParams();
     if (limit) q.set('limit', String(limit));

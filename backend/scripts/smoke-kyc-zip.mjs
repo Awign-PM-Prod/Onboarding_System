@@ -74,6 +74,11 @@ await check('kycFolderName: safe, readable folder names', () => {
   assert.equal(sanitizePathPart('  a   b  '), 'a b');
 });
 
+await check('kycFolderName: Employee ID when there is one, mobile otherwise', () => {
+  assert.equal(kycFolderName({ name: 'Ravi', mobile: '9876543210', emp_code: 'AWG/101' }), 'Ravi_AWG-101');
+  assert.equal(kycFolderName({ name: 'Ravi', mobile: '9876543210', emp_code: '  ' }), 'Ravi_9876543210');
+});
+
 await check('extFromPath', () => {
   assert.equal(extFromPath('a/b/c.PDF'), 'pdf');
   assert.equal(extFromPath('a/b'), 'bin');

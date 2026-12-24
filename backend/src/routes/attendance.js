@@ -39,7 +39,7 @@ import {
   exportFilename
 } from '../utils/attendanceExport.js';
 import { canAccessClientAsLead, loadUserRole } from '../utils/roleAccess.js';
-import { canReviewClientAsLead, listAttendanceLeadRecipients } from '../utils/clientPayrollLeads.js';
+import { listAttendanceLeadRecipients } from '../utils/clientPayrollLeads.js';
 import { NOT_ALLOCATED_ERROR } from '../utils/payrollLeadAllocationCore.js';
 import {
   isProgramManagerForClient,
@@ -70,13 +70,13 @@ async function resolveClientAccess(req, clientId) {
 
   const isPm = user.role === 'PROGRAM_MANAGER'
     && (await isProgramManagerForClient(user.id, clientId));
-  const isPl = canAccessClientAsLead(user, client);
+  // Super Admin, or a Payroll Lead allocated to this client.
+  const isPl = await canAccessClientAsLead(user, clientId);
   if (!isPm && !isPl) {
     return { ok: false, status: 403, error: 'Not authorized for this client' };
   }
 
-  // Any Payroll Lead can open the sheet; only allocated ones (and Super Admin) can lock / unlock it.
-  const canReview = isPl && (await canReviewClientAsLead(user, clientId));
+  const canReview = isPl;
 
   req.user.role = user.role;
   req.user.profile = user;
@@ -216,7 +216,7 @@ async function deleteEmpCodesFromSheet(sheetId, empCodes) {
 /**
  * After LWD is set on an earlier month, drop that emp from unlocked later-month sheets.
  */
-async function removeEmployeesFromLaterSheets({
+export async function removeEmployeesFromLaterSheets({
   clientId,
   exits,
   actorUserId = null,
@@ -509,7 +509,7 @@ function sheetEditScope(sheet) {
   return String(sheet?.edit_scope || 'NONE').toUpperCase();
 }
 
-function canUserEditSheet(sheet, access, grantUserIds = []) {
+export function canUserEditSheet(sheet, access, grantUserIds = []) {
   if (!sheet || sheet.locked) return false;
   if (access.isPl) return true;
   if (!access.isPm) return false;
@@ -1313,6 +1313,319 @@ router.get('/:sheetId/export', async (req, res, next) => {
 });
 
 // PATCH batch save row changes (day marks, incentive, remarks)
+/**
+ * Apply row edits (LWD, status, day marks, incentives, remarks) to one sheet: recalculates the rows,
+ * forward YTD and removes employees whose LWD fell before later unlocked sheets. Shared by
+ * PATCH /:sheetId/rows and the bulk Employee ID / LWD upload. The caller checks edit access.
+ * Errors meant for the user carry .status. Returns the client policy used.
+ */
+export async function applyAttendanceRowChanges({ clientId, sheet, changes, actorUserId, actorRole }) {
+  const monthYmVal = monthYm(sheet.attendance_month);
+  const client_policy = await loadClientPolicyForResponse(clientId, monthYmVal);
+  const year = Number(monthYmVal?.slice(0, 4)) || new Date().getFullYear();
+  const affectedEmployeeIds = [];
+  const lwdExitsToCascade = [];
+
+  for (const change of changes) {
+    const rowId = change?.row_id;
+    if (!rowId) continue;
+
+    const { data: row, error: rowErr } = await supabaseAdmin
+      .from('attendance_rows')
+      .select('*')
+      .eq('id', rowId)
+      .eq('sheet_id', sheet.id)
+      .maybeSingle();
+    if (rowErr) throw rowErr;
+    if (!row) continue;
+    const [rowWithState] = await attachEmployeeStatesToRows([row]);
+    Object.assign(row, rowWithState);
+
+    const beforeFields = {
+      status_label: row.status_label,
+      incentive: row.incentive,
+      addon_incentive: row.addon_incentive,
+      arrear_days: row.arrear_days,
+      remarks: row.remarks,
+      lwd: row.lwd
+    };
+    const dayMarkChanges = [];
+
+    let effectiveLwd = parseIsoDate(row.lwd);
+    if (change.lwd !== undefined) {
+      if (change.lwd === null || change.lwd === '') {
+        effectiveLwd = null;
+      } else {
+        const parsed = parseIsoDate(change.lwd);
+        if (!parsed) {
+          const err = new Error('LWD must be a valid date (YYYY-MM-DD).');
+          err.status = 400;
+          throw err;
+        }
+        effectiveLwd = parsed;
+      }
+    }
+
+    if (Array.isArray(change.day_marks)) {
+      for (const dm of change.day_marks) {
+        const markDate = String(dm?.mark_date ?? '').slice(0, 10);
+        const code = normalizeAttendanceCode(dm?.code);
+        if (!markDate || !code || !isValidAttendanceCode(code)) continue;
+        if (effectiveLwd && isAfterLwd(markDate, effectiveLwd)) continue;
+
+        const { data: existingMark, error: mErr } = await supabaseAdmin
+          .from('attendance_day_marks')
+          .select('*')
+          .eq('row_id', row.id)
+          .eq('mark_date', markDate)
+          .maybeSingle();
+        if (mErr) throw mErr;
+
+        const beforeCode = existingMark?.code ?? null;
+        if (String(beforeCode ?? '').toUpperCase() !== String(code ?? '').toUpperCase()) {
+          dayMarkChanges.push({ markDate, before: beforeCode, after: code });
+        }
+
+        if (existingMark) {
+          const { error: uErr } = await supabaseAdmin
+            .from('attendance_day_marks')
+            .update({ code })
+            .eq('id', existingMark.id);
+          if (uErr) throw uErr;
+        } else {
+          const { error: cErr } = await supabaseAdmin
+            .from('attendance_day_marks')
+            .insert({ row_id: row.id, mark_date: markDate, code });
+          if (cErr) throw cErr;
+        }
+      }
+    }
+
+    const rowUpdate = { updated_at: new Date().toISOString() };
+    if (change.lwd !== undefined) {
+      rowUpdate.lwd = effectiveLwd;
+    }
+    if (change.status_label !== undefined) {
+      const raw = change.status_label;
+      if (raw === null || raw === '') {
+        rowUpdate.status_label = null;
+      } else {
+        const normalized = normalizeEmployeeStatus(raw);
+        if (normalized) rowUpdate.status_label = normalized;
+      }
+    }
+    if (change.addon_incentive !== undefined) {
+      const n = change.addon_incentive === null || change.addon_incentive === ''
+        ? null
+        : Number(change.addon_incentive);
+      rowUpdate.addon_incentive = Number.isFinite(n) ? n : null;
+    }
+    if (change.arrear_days !== undefined) {
+      const n = change.arrear_days === null || change.arrear_days === ''
+        ? null
+        : Number(change.arrear_days);
+      rowUpdate.arrear_days = Number.isFinite(n) ? n : null;
+    }
+    if (change.remarks !== undefined) {
+      const s = String(change.remarks ?? '').trim();
+      rowUpdate.remarks = s || null;
+    }
+
+    let { data: allMarks, error: allErr } = await supabaseAdmin
+      .from('attendance_day_marks')
+      .select('mark_date, code')
+      .eq('row_id', row.id);
+    if (allErr) throw allErr;
+
+    const pendingStatus = 'status_label' in rowUpdate ? rowUpdate.status_label : row.status_label;
+    if (effectiveLwd && isLwdInMonth(effectiveLwd, monthYmVal)) {
+      const lwdMark = (allMarks ?? []).find((m) => parseIsoDate(m.mark_date) === effectiveLwd);
+      const exitFromCell = isExitCode(lwdMark?.code) ? String(lwdMark.code).toUpperCase() : null;
+      const exitFromStatus = exitCodeFromStatus(pendingStatus) || exitCodeFromStatus(row.status_label);
+      const exitCode = exitFromCell || exitFromStatus;
+      if (!exitCode) {
+        const err = new Error('LWD date must be AB, R, or T (Abscond, Resigned, or Termination).');
+        err.status = 400;
+        throw err;
+      }
+      if (pendingStatus && !isExitStatus(pendingStatus) && pendingStatus !== statusFromExitCode(exitCode)) {
+        const err = new Error('When LWD is set, Status must be Abscond, Resigned, or Termination.');
+        err.status = 400;
+        throw err;
+      }
+      rowUpdate.status_label = statusFromExitCode(exitCode);
+      const nextMarks = applyLwdToDayMarks(allMarks ?? [], effectiveLwd, exitCode);
+      const lwdDay = nextMarks.find((m) => parseIsoDate(m.mark_date) === effectiveLwd);
+      if (lwdDay) {
+        const existingLwd = (allMarks ?? []).find((m) => parseIsoDate(m.mark_date) === effectiveLwd);
+        if (existingLwd) {
+          if (String(existingLwd.code ?? '').toUpperCase() !== exitCode) {
+            dayMarkChanges.push({
+              markDate: effectiveLwd,
+              before: existingLwd.code,
+              after: exitCode
+            });
+          }
+          const { error: uErr } = await supabaseAdmin
+            .from('attendance_day_marks')
+            .update({ code: exitCode })
+            .eq('row_id', row.id)
+            .eq('mark_date', effectiveLwd);
+          if (uErr) throw uErr;
+        } else {
+          dayMarkChanges.push({ markDate: effectiveLwd, before: null, after: exitCode });
+          const { error: cErr } = await supabaseAdmin
+            .from('attendance_day_marks')
+            .insert({ row_id: row.id, mark_date: effectiveLwd, code: exitCode });
+          if (cErr) throw cErr;
+        }
+      }
+    } else if (effectiveLwd && pendingStatus && !isExitStatus(pendingStatus)) {
+      const err = new Error('When LWD is set, Status must be Abscond, Resigned, or Termination.');
+      err.status = 400;
+      throw err;
+    }
+
+    if (effectiveLwd) {
+      const { error: delErr } = await supabaseAdmin
+        .from('attendance_day_marks')
+        .delete()
+        .eq('row_id', row.id)
+        .gt('mark_date', effectiveLwd);
+      if (delErr) throw delErr;
+    }
+
+    ({ data: allMarks, error: allErr } = await supabaseAdmin
+      .from('attendance_day_marks')
+      .select('mark_date, code')
+      .eq('row_id', row.id));
+    if (allErr) throw allErr;
+
+    const rowForCalc = { ...row, lwd: effectiveLwd, status_label: rowUpdate.status_label ?? pendingStatus };
+    allMarks = await applyDefaultMarksForRow(
+      row.id,
+      allMarks ?? [],
+      client_policy,
+      monthYmVal,
+      { doj: row.doj, lwd: effectiveLwd, state: row.state }
+    );
+
+    const ytdMap = row.employee_id
+      ? await fetchYtdTakenByEmployee(clientId, year, monthYmVal, [row.employee_id])
+      : new Map();
+    const carryMap = row.employee_id
+      ? await fetchCarryInByEmployee(clientId, year, [row.employee_id])
+      : new Map();
+    const ctx = leaveYtdContext(ytdMap, carryMap, row.employee_id);
+    const summary = await recalculateRowSummary({
+      row: rowForCalc,
+      dayMarks: allMarks ?? [],
+      policyBundle: client_policy,
+      monthYm: monthYmVal,
+      ytdTaken: ctx.ytdTaken,
+      ytdDaysWorked: ctx.ytdDaysWorked,
+      carryIn: ctx.carryIn
+    });
+
+    Object.assign(rowUpdate, {
+      paid_days: summary.paid_days,
+      lop: summary.lop,
+      not_considered: summary.not_considered,
+      total_days: summary.total_days,
+      legend_totals: summary.legend_totals,
+      leave_summary: summary.leave_summary,
+      incentive: summary.incentive
+    });
+
+    const { error: totErr } = await supabaseAdmin
+      .from('attendance_rows')
+      .update(rowUpdate)
+      .eq('id', row.id);
+    if (totErr) throw totErr;
+
+    if (
+      'lwd' in rowUpdate
+      && rowUpdate.lwd
+      && parseIsoDate(beforeFields.lwd) !== parseIsoDate(rowUpdate.lwd)
+    ) {
+      lwdExitsToCascade.push({
+        emp_code: row.emp_code,
+        lwd: rowUpdate.lwd,
+        status_label: rowUpdate.status_label ?? pendingStatus ?? row.status_label
+      });
+    }
+
+    const fieldChanged =
+      ('lwd' in rowUpdate && beforeFields.lwd !== rowUpdate.lwd)
+      || ('status_label' in rowUpdate && beforeFields.status_label !== rowUpdate.status_label)
+      || (change.addon_incentive !== undefined && beforeFields.addon_incentive !== rowUpdate.addon_incentive)
+      || (change.arrear_days !== undefined && beforeFields.arrear_days !== rowUpdate.arrear_days)
+      || (change.remarks !== undefined && beforeFields.remarks !== rowUpdate.remarks);
+
+    if (dayMarkChanges.length) {
+      await writeLog({
+        sheetId: sheet.id,
+        rowId: row.id,
+        action: 'CELL_CHANGE',
+        actorUserId: actorUserId,
+        actorRole: actorRole,
+        beforeJson: { day_marks: dayMarkChanges.map((c) => ({ mark_date: c.markDate, code: c.before })) },
+        afterJson: { day_marks: dayMarkChanges.map((c) => ({ mark_date: c.markDate, code: c.after })) },
+        message: buildDayMarkChangeMessage(row.emp_code, dayMarkChanges)
+      });
+    }
+    if (fieldChanged) {
+      const afterFields = {
+        lwd: 'lwd' in rowUpdate ? rowUpdate.lwd : beforeFields.lwd,
+        status_label: 'status_label' in rowUpdate
+          ? rowUpdate.status_label
+          : beforeFields.status_label,
+        addon_incentive: rowUpdate.addon_incentive !== undefined
+          ? rowUpdate.addon_incentive
+          : beforeFields.addon_incentive,
+        arrear_days: rowUpdate.arrear_days !== undefined
+          ? rowUpdate.arrear_days
+          : beforeFields.arrear_days,
+        remarks: rowUpdate.remarks !== undefined ? rowUpdate.remarks : beforeFields.remarks
+      };
+      await writeLog({
+        sheetId: sheet.id,
+        rowId: row.id,
+        action: 'ROW_FIELD_CHANGE',
+        actorUserId: actorUserId,
+        actorRole: actorRole,
+        beforeJson: beforeFields,
+        afterJson: afterFields,
+        message: buildRowFieldChangeMessage(row.emp_code, beforeFields, afterFields)
+      });
+    }
+
+    if (row.employee_id) affectedEmployeeIds.push(row.employee_id);
+  }
+
+  if (affectedEmployeeIds.length) {
+    await recalculateForwardYtdForEmployees(clientId, monthYmVal, affectedEmployeeIds);
+  }
+
+  if (lwdExitsToCascade.length) {
+    await removeEmployeesFromLaterSheets({
+      clientId,
+      exits: lwdExitsToCascade,
+      actorUserId: actorUserId,
+      actorRole: actorRole
+    });
+  }
+
+  if (sheet.status === 'SUBMITTED') {
+    await supabaseAdmin
+      .from('attendance_sheets')
+      .update({ status: 'DRAFT', updated_at: new Date().toISOString() })
+      .eq('id', sheet.id);
+  }
+
+  return client_policy;
+}
+
 router.patch('/:sheetId/rows', async (req, res, next) => {
   try {
     const clientId = req.params.clientId;
@@ -1343,308 +1656,13 @@ router.patch('/:sheetId/rows', async (req, res, next) => {
       (grantsForPatch ?? []).map((g) => g.user_id)
     );
 
-    const monthYmVal = monthYm(sheet.attendance_month);
-    const client_policy = await loadClientPolicyForResponse(clientId, monthYmVal);
-    const year = Number(monthYmVal?.slice(0, 4)) || new Date().getFullYear();
-    const affectedEmployeeIds = [];
-    const lwdExitsToCascade = [];
-
-    for (const change of changes) {
-      const rowId = change?.row_id;
-      if (!rowId) continue;
-
-      const { data: row, error: rowErr } = await supabaseAdmin
-        .from('attendance_rows')
-        .select('*')
-        .eq('id', rowId)
-        .eq('sheet_id', sheet.id)
-        .maybeSingle();
-      if (rowErr) throw rowErr;
-      if (!row) continue;
-      const [rowWithState] = await attachEmployeeStatesToRows([row]);
-      Object.assign(row, rowWithState);
-
-      const beforeFields = {
-        status_label: row.status_label,
-        incentive: row.incentive,
-        addon_incentive: row.addon_incentive,
-        arrear_days: row.arrear_days,
-        remarks: row.remarks,
-        lwd: row.lwd
-      };
-      const dayMarkChanges = [];
-
-      let effectiveLwd = parseIsoDate(row.lwd);
-      if (change.lwd !== undefined) {
-        if (change.lwd === null || change.lwd === '') {
-          effectiveLwd = null;
-        } else {
-          const parsed = parseIsoDate(change.lwd);
-          if (!parsed) {
-            const err = new Error('LWD must be a valid date (YYYY-MM-DD).');
-            err.status = 400;
-            throw err;
-          }
-          effectiveLwd = parsed;
-        }
-      }
-
-      if (Array.isArray(change.day_marks)) {
-        for (const dm of change.day_marks) {
-          const markDate = String(dm?.mark_date ?? '').slice(0, 10);
-          const code = normalizeAttendanceCode(dm?.code);
-          if (!markDate || !code || !isValidAttendanceCode(code)) continue;
-          if (effectiveLwd && isAfterLwd(markDate, effectiveLwd)) continue;
-
-          const { data: existingMark, error: mErr } = await supabaseAdmin
-            .from('attendance_day_marks')
-            .select('*')
-            .eq('row_id', row.id)
-            .eq('mark_date', markDate)
-            .maybeSingle();
-          if (mErr) throw mErr;
-
-          const beforeCode = existingMark?.code ?? null;
-          if (String(beforeCode ?? '').toUpperCase() !== String(code ?? '').toUpperCase()) {
-            dayMarkChanges.push({ markDate, before: beforeCode, after: code });
-          }
-
-          if (existingMark) {
-            const { error: uErr } = await supabaseAdmin
-              .from('attendance_day_marks')
-              .update({ code })
-              .eq('id', existingMark.id);
-            if (uErr) throw uErr;
-          } else {
-            const { error: cErr } = await supabaseAdmin
-              .from('attendance_day_marks')
-              .insert({ row_id: row.id, mark_date: markDate, code });
-            if (cErr) throw cErr;
-          }
-        }
-      }
-
-      const rowUpdate = { updated_at: new Date().toISOString() };
-      if (change.lwd !== undefined) {
-        rowUpdate.lwd = effectiveLwd;
-      }
-      if (change.status_label !== undefined) {
-        const raw = change.status_label;
-        if (raw === null || raw === '') {
-          rowUpdate.status_label = null;
-        } else {
-          const normalized = normalizeEmployeeStatus(raw);
-          if (normalized) rowUpdate.status_label = normalized;
-        }
-      }
-      if (change.addon_incentive !== undefined) {
-        const n = change.addon_incentive === null || change.addon_incentive === ''
-          ? null
-          : Number(change.addon_incentive);
-        rowUpdate.addon_incentive = Number.isFinite(n) ? n : null;
-      }
-      if (change.arrear_days !== undefined) {
-        const n = change.arrear_days === null || change.arrear_days === ''
-          ? null
-          : Number(change.arrear_days);
-        rowUpdate.arrear_days = Number.isFinite(n) ? n : null;
-      }
-      if (change.remarks !== undefined) {
-        const s = String(change.remarks ?? '').trim();
-        rowUpdate.remarks = s || null;
-      }
-
-      let { data: allMarks, error: allErr } = await supabaseAdmin
-        .from('attendance_day_marks')
-        .select('mark_date, code')
-        .eq('row_id', row.id);
-      if (allErr) throw allErr;
-
-      const pendingStatus = 'status_label' in rowUpdate ? rowUpdate.status_label : row.status_label;
-      if (effectiveLwd && isLwdInMonth(effectiveLwd, monthYmVal)) {
-        const lwdMark = (allMarks ?? []).find((m) => parseIsoDate(m.mark_date) === effectiveLwd);
-        const exitFromCell = isExitCode(lwdMark?.code) ? String(lwdMark.code).toUpperCase() : null;
-        const exitFromStatus = exitCodeFromStatus(pendingStatus) || exitCodeFromStatus(row.status_label);
-        const exitCode = exitFromCell || exitFromStatus;
-        if (!exitCode) {
-          const err = new Error('LWD date must be AB, R, or T (Abscond, Resigned, or Termination).');
-          err.status = 400;
-          throw err;
-        }
-        if (pendingStatus && !isExitStatus(pendingStatus) && pendingStatus !== statusFromExitCode(exitCode)) {
-          const err = new Error('When LWD is set, Status must be Abscond, Resigned, or Termination.');
-          err.status = 400;
-          throw err;
-        }
-        rowUpdate.status_label = statusFromExitCode(exitCode);
-        const nextMarks = applyLwdToDayMarks(allMarks ?? [], effectiveLwd, exitCode);
-        const lwdDay = nextMarks.find((m) => parseIsoDate(m.mark_date) === effectiveLwd);
-        if (lwdDay) {
-          const existingLwd = (allMarks ?? []).find((m) => parseIsoDate(m.mark_date) === effectiveLwd);
-          if (existingLwd) {
-            if (String(existingLwd.code ?? '').toUpperCase() !== exitCode) {
-              dayMarkChanges.push({
-                markDate: effectiveLwd,
-                before: existingLwd.code,
-                after: exitCode
-              });
-            }
-            const { error: uErr } = await supabaseAdmin
-              .from('attendance_day_marks')
-              .update({ code: exitCode })
-              .eq('row_id', row.id)
-              .eq('mark_date', effectiveLwd);
-            if (uErr) throw uErr;
-          } else {
-            dayMarkChanges.push({ markDate: effectiveLwd, before: null, after: exitCode });
-            const { error: cErr } = await supabaseAdmin
-              .from('attendance_day_marks')
-              .insert({ row_id: row.id, mark_date: effectiveLwd, code: exitCode });
-            if (cErr) throw cErr;
-          }
-        }
-      } else if (effectiveLwd && pendingStatus && !isExitStatus(pendingStatus)) {
-        const err = new Error('When LWD is set, Status must be Abscond, Resigned, or Termination.');
-        err.status = 400;
-        throw err;
-      }
-
-      if (effectiveLwd) {
-        const { error: delErr } = await supabaseAdmin
-          .from('attendance_day_marks')
-          .delete()
-          .eq('row_id', row.id)
-          .gt('mark_date', effectiveLwd);
-        if (delErr) throw delErr;
-      }
-
-      ({ data: allMarks, error: allErr } = await supabaseAdmin
-        .from('attendance_day_marks')
-        .select('mark_date, code')
-        .eq('row_id', row.id));
-      if (allErr) throw allErr;
-
-      const rowForCalc = { ...row, lwd: effectiveLwd, status_label: rowUpdate.status_label ?? pendingStatus };
-      allMarks = await applyDefaultMarksForRow(
-        row.id,
-        allMarks ?? [],
-        client_policy,
-        monthYmVal,
-        { doj: row.doj, lwd: effectiveLwd, state: row.state }
-      );
-
-      const ytdMap = row.employee_id
-        ? await fetchYtdTakenByEmployee(clientId, year, monthYmVal, [row.employee_id])
-        : new Map();
-      const carryMap = row.employee_id
-        ? await fetchCarryInByEmployee(clientId, year, [row.employee_id])
-        : new Map();
-      const ctx = leaveYtdContext(ytdMap, carryMap, row.employee_id);
-      const summary = await recalculateRowSummary({
-        row: rowForCalc,
-        dayMarks: allMarks ?? [],
-        policyBundle: client_policy,
-        monthYm: monthYmVal,
-        ytdTaken: ctx.ytdTaken,
-        ytdDaysWorked: ctx.ytdDaysWorked,
-        carryIn: ctx.carryIn
-      });
-
-      Object.assign(rowUpdate, {
-        paid_days: summary.paid_days,
-        lop: summary.lop,
-        not_considered: summary.not_considered,
-        total_days: summary.total_days,
-        legend_totals: summary.legend_totals,
-        leave_summary: summary.leave_summary,
-        incentive: summary.incentive
-      });
-
-      const { error: totErr } = await supabaseAdmin
-        .from('attendance_rows')
-        .update(rowUpdate)
-        .eq('id', row.id);
-      if (totErr) throw totErr;
-
-      if (
-        'lwd' in rowUpdate
-        && rowUpdate.lwd
-        && parseIsoDate(beforeFields.lwd) !== parseIsoDate(rowUpdate.lwd)
-      ) {
-        lwdExitsToCascade.push({
-          emp_code: row.emp_code,
-          lwd: rowUpdate.lwd,
-          status_label: rowUpdate.status_label ?? pendingStatus ?? row.status_label
-        });
-      }
-
-      const fieldChanged =
-        ('lwd' in rowUpdate && beforeFields.lwd !== rowUpdate.lwd)
-        || ('status_label' in rowUpdate && beforeFields.status_label !== rowUpdate.status_label)
-        || (change.addon_incentive !== undefined && beforeFields.addon_incentive !== rowUpdate.addon_incentive)
-        || (change.arrear_days !== undefined && beforeFields.arrear_days !== rowUpdate.arrear_days)
-        || (change.remarks !== undefined && beforeFields.remarks !== rowUpdate.remarks);
-
-      if (dayMarkChanges.length) {
-        await writeLog({
-          sheetId: sheet.id,
-          rowId: row.id,
-          action: 'CELL_CHANGE',
-          actorUserId: req.user.id,
-          actorRole: access.user.role,
-          beforeJson: { day_marks: dayMarkChanges.map((c) => ({ mark_date: c.markDate, code: c.before })) },
-          afterJson: { day_marks: dayMarkChanges.map((c) => ({ mark_date: c.markDate, code: c.after })) },
-          message: buildDayMarkChangeMessage(row.emp_code, dayMarkChanges)
-        });
-      }
-      if (fieldChanged) {
-        const afterFields = {
-          lwd: 'lwd' in rowUpdate ? rowUpdate.lwd : beforeFields.lwd,
-          status_label: 'status_label' in rowUpdate
-            ? rowUpdate.status_label
-            : beforeFields.status_label,
-          addon_incentive: rowUpdate.addon_incentive !== undefined
-            ? rowUpdate.addon_incentive
-            : beforeFields.addon_incentive,
-          arrear_days: rowUpdate.arrear_days !== undefined
-            ? rowUpdate.arrear_days
-            : beforeFields.arrear_days,
-          remarks: rowUpdate.remarks !== undefined ? rowUpdate.remarks : beforeFields.remarks
-        };
-        await writeLog({
-          sheetId: sheet.id,
-          rowId: row.id,
-          action: 'ROW_FIELD_CHANGE',
-          actorUserId: req.user.id,
-          actorRole: access.user.role,
-          beforeJson: beforeFields,
-          afterJson: afterFields,
-          message: buildRowFieldChangeMessage(row.emp_code, beforeFields, afterFields)
-        });
-      }
-
-      if (row.employee_id) affectedEmployeeIds.push(row.employee_id);
-    }
-
-    if (affectedEmployeeIds.length) {
-      await recalculateForwardYtdForEmployees(clientId, monthYmVal, affectedEmployeeIds);
-    }
-
-    if (lwdExitsToCascade.length) {
-      await removeEmployeesFromLaterSheets({
-        clientId,
-        exits: lwdExitsToCascade,
-        actorUserId: req.user.id,
-        actorRole: access.user.role
-      });
-    }
-
-    if (sheet.status === 'SUBMITTED') {
-      await supabaseAdmin
-        .from('attendance_sheets')
-        .update({ status: 'DRAFT', updated_at: new Date().toISOString() })
-        .eq('id', sheet.id);
-    }
+    const client_policy = await applyAttendanceRowChanges({
+      clientId,
+      sheet,
+      changes,
+      actorUserId: req.user.id,
+      actorRole: access.user.role
+    });
 
     const bundle = await fetchSheetBundle(sheet.id);
     const caps = buildCapabilities(bundle.sheet, access, bundle.grant_user_ids);

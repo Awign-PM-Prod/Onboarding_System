@@ -12,6 +12,7 @@ export const EMPLOYEE_DUMP_HEADERS = [
   'Working State',
   'Working Location',
   'Client Name',
+  'Employee ID',
   'Salutation',
   'First Name',
   'Middle Name',
@@ -106,6 +107,36 @@ export function parseEmployeeDumpQuery(query) {
   return { clientId: clientId || null, status, wantCount: format.toLowerCase() === 'count' };
 }
 
+const DUMP_ID_LIST_MAX = 5000;
+
+/**
+ * Validate POST /employee-dump body: { client_ids: [], employee_ids?: [], status, format }.
+ * client_ids [] = every client; employee_ids omitted = every employee of those clients.
+ * Returns { clientIds, employeeIds, status, wantCount } or { error } (→ 400).
+ */
+export function parseEmployeeDumpBody(body) {
+  const b = body || {};
+  const status = str(b.status);
+  if (!EMPLOYEE_DUMP_STATUS_FILTERS.includes(status)) return { error: 'Invalid status filter.' };
+  const format = str(b.format).toLowerCase();
+  if (format && !DUMP_FORMATS.has(format)) return { error: 'Invalid format. Use count or csv.' };
+
+  const idList = (v) => (v == null ? [] : Array.isArray(v) ? v.map(str) : null);
+  const clientIds = idList(b.client_ids);
+  if (!clientIds || clientIds.length > DUMP_ID_LIST_MAX || clientIds.some((id) => !UUID_RE.test(id))) {
+    return { error: 'Invalid client id.' };
+  }
+  let employeeIds = null;
+  if (b.employee_ids != null) {
+    employeeIds = idList(b.employee_ids);
+    if (!employeeIds || employeeIds.length > DUMP_ID_LIST_MAX || employeeIds.some((id) => !UUID_RE.test(id))) {
+      return { error: 'Invalid employee id.' };
+    }
+    if (employeeIds.length === 0) return { error: 'Select at least one employee.' };
+  }
+  return { clientIds: [...new Set(clientIds)], employeeIds, status, wantCount: format === 'count' };
+}
+
 export function isPlApproved(form) {
   if (!form) return false;
   return str(form.review_status) === 'APPROVED' && str(form.payroll_review_status) === 'PAYROLL_APPROVED';
@@ -196,6 +227,8 @@ export function buildEmployeeDumpRow({ employee, client, form, assignment }) {
     'Working State': firstNonEmpty(employee?.state, client?.state),
     'Working Location': str(employee?.region),
     'Client Name': str(client?.client_name),
+    // Exit clears employees.emp_code; the closed assignment keeps a copy.
+    'Employee ID': firstNonEmpty(employee?.emp_code, assignment?.emp_code),
     Salutation: salutationFromGender(f.aad_gender),
     'First Name': name.first,
     'Middle Name': name.middle,

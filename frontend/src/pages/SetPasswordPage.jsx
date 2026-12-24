@@ -85,8 +85,8 @@ export default function SetPasswordPage() {
   return (
     <div className="flex min-h-screen items-center justify-center bg-slate-50 p-6">
       <main className="w-full max-w-md rounded-lg border border-slate-200 bg-white p-8 shadow-sm">
-        <div className="mb-6 flex items-center gap-3">
-          <img src="/logo.png" alt="Staffing-Go logo" className="h-12 w-12 rounded-xl" draggable={false} />
+        <div className="mb-6 flex flex-col items-center gap-2 text-center">
+          <img src="/logo-full.png" alt="Staffio logo" className="h-24 w-24 object-contain" draggable={false} />
           <div>
             <h1 className="text-2xl font-semibold leading-tight text-slate-900">Set up your account</h1>
             <p className="text-sm text-slate-500">Choose your name and password to sign in.</p>

@@ -72,3 +72,30 @@ export function aadhaarEditError(form) {
   }
   return null;
 }
+
+export const AADHAAR_LAST4_MISMATCH = 'AADHAAR_LAST4_MISMATCH';
+
+/**
+ * Why the employee may not confirm a corrected number now, or null when they may: only right after a
+ * DigiLocker last-4 mismatch (details saved, unverified, no number) and while the form is still editable.
+ */
+export function confirmNumberError(form, editLockError) {
+  if (editLockError) return editLockError;
+  const ok =
+    form?.aadhaar_verified === false &&
+    !hasAadhaarNumber(form) &&
+    Boolean(String(form?.aad_name ?? '').trim()) &&
+    /^\d{4}$/.test(String(form?.aad_last4 ?? '').trim());
+  return ok ? null : 'Please verify your Aadhaar via DigiLocker first.';
+}
+
+/**
+ * Typed number (saved when DigiLocker started) vs the last 4 digits DigiLocker returned.
+ * @returns {'match' | 'mismatch' | 'no_last4' | 'no_number'}
+ */
+export function digilockerNumberDecision(storedNumber, uidLast4) {
+  const number = String(storedNumber ?? '').trim();
+  if (!/^\d{12}$/.test(number)) return 'no_number';
+  if (!uidLast4) return 'no_last4';
+  return number.endsWith(uidLast4) ? 'match' : 'mismatch';
+}

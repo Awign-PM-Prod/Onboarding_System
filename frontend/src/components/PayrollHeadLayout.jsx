@@ -109,7 +109,7 @@ export default function PayrollHeadLayout() {
           >
             {mobileNavOpen ? <IconClose className="h-6 w-6" /> : <IconMenu className="h-6 w-6" />}
           </button>
-          <span className="min-w-0 truncate text-sm font-semibold text-slate-900">Staffing-Go</span>
+          <span className="min-w-0 truncate text-sm font-semibold text-slate-900">Staffio</span>
         </header>
 
         <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-y-contain">

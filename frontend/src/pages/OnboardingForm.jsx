@@ -470,6 +470,31 @@ function isEmptyForCorrection(v) {
 }
 
 const STEP_ORDER = ['personal', 'qualification', 'kyc', 'photo'];
+
+/** 12-digit Aadhaar number box shown before (and after a mismatch from) DigiLocker. */
+function DigilockerAadhaarInput({ value, onChange, error }) {
+  const showError = Boolean(error) && aadhaarDigits(value).length === 12;
+  return (
+    <div className="mb-4">
+      <label htmlFor="digilocker-aadhaar-number" className="block text-sm font-medium text-slate-700">
+        Aadhaar Number <span className="text-rose-600">*</span>
+      </label>
+      <input
+        id="digilocker-aadhaar-number"
+        type="text"
+        inputMode="numeric"
+        autoComplete="off"
+        placeholder="XXXX XXXX XXXX"
+        value={value}
+        onChange={(e) => onChange(formatAadhaarInput(e.target.value))}
+        className={`mt-1 w-full rounded-xl border px-3 py-3 text-base tracking-widest text-slate-900 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 ${
+          showError ? 'border-rose-400' : 'border-slate-300'
+        }`}
+      />
+      {showError && <p className="mt-1 text-xs text-rose-600">{error}</p>}
+    </div>
+  );
+}
 const STEP_PREFIX_RULES = {
   personal: ['email', 'pd_'],
   qualification: ['qual_'],
@@ -1691,8 +1716,8 @@ function KycDocumentsForm({ jobForm, mobile, employeeId, onPrevious, onSaveSucce
   const shouldShow = (field) => !correction?.active || correction.visibleFields.has(field);
   const isRequired = (field, fallbackRequired = false) =>
     correction?.active ? correction.requiredFields.has(field) : fallbackRequired;
-  // In a correction the number is asked for only when it is missing.
-  const showAadhaarNumber = !correction?.active || !hasAadhaarNumber(jobForm);
+  // The number is typed before DigiLocker now; here it is asked for only when it is still missing.
+  const showAadhaarNumber = !hasAadhaarNumber(jobForm);
   const docsOk =
     (!showAadhaarNumber || !aadhaarError) &&
     (!isRequired('kyc_aadhar_front_url', true) || Boolean(String(frontUrl).trim())) &&
@@ -3988,6 +4013,9 @@ export default function OnboardingForm() {
   const [otpVerifying, setOtpVerifying] = useState(false);
   const [aadhaarError, setAadhaarError] = useState('');
   const [digilockerCompleting, setDigilockerCompleting] = useState(false);
+  // Full Aadhaar number typed before DigiLocker (DigiLocker only returns the last 4 digits).
+  const [digilockerAadhaar, setDigilockerAadhaar] = useState('');
+  const digilockerAadhaarError = aadhaarNumberError(digilockerAadhaar);
 
   const [aadhaarComplete, setAadhaarComplete] = useState(false);
   const [aadhaarKyc, setAadhaarKyc] = useState(null);
@@ -4201,9 +4229,10 @@ export default function OnboardingForm() {
     const savedKyc = aadhaarKycFromForm(form);
     const verifiedWithKyc =
       form?.aadhaar_verified === true && Boolean(savedKyc?.aad_name);
-    // Full 12-digit Aadhaar (OTP path) → resume OTP. Digilocker often returns only
-    // masked digits, so treat verified+KYC as already complete and let them proceed.
-    const canUseResumeFlow = verifiedWithKyc && TWELVE_DIGIT_REGEX.test(savedAadhaar);
+    // Verified + KYC means complete. The full number is now typed before DigiLocker, so a saved
+    // 12-digit number no longer means the old OTP path; returning employees are not asked for an
+    // Aadhaar OTP again (the resume-OTP screens below stay for that old path but are not entered).
+    const canUseResumeFlow = false;
 
     setAadhaar(savedAadhaar);
     setOtp('');
@@ -4222,6 +4251,18 @@ export default function OnboardingForm() {
       setAadhaarKyc(savedKyc);
       setAadhaarComplete(true);
       setAadhaarPhase(null);
+      return;
+    }
+
+    // DigiLocker details saved but not verified: the typed number did not match its last 4 digits.
+    if (form?.aadhaar_verified === false && savedKyc?.aad_name) {
+      setAadhaarComplete(false);
+      setAadhaarResumeFlow(false);
+      setAadhaarKyc(null);
+      setAadhaarPhase('fix_number');
+      setAadhaarError(
+        'The Aadhaar number you entered does not match the Aadhaar verified on DigiLocker. Please correct it.'
+      );
       return;
     }
 
@@ -4324,10 +4365,19 @@ export default function OnboardingForm() {
 
   const handleStartAadhaarDigilocker = async () => {
     if (aadhaarSubmitting || !mobileVerified) return;
+    if (digilockerAadhaarError) {
+      setAadhaarPhase('digilocker');
+      setAadhaarError(digilockerAadhaarError);
+      return;
+    }
     setAadhaarSubmitting(true);
     setAadhaarError('');
     try {
-      const result = await api.startAadhaarDigilocker({ mobile, employeeId });
+      const result = await api.startAadhaarDigilocker({
+        mobile,
+        employeeId,
+        aadhaarNumber: aadhaarDigits(digilockerAadhaar),
+      });
       const digilockerUrl = String(result?.digilockerUrl ?? '').trim();
       if (!digilockerUrl) {
         throw new Error('Digilocker did not return a redirect URL.');
@@ -4349,6 +4399,29 @@ export default function OnboardingForm() {
       window.location.assign(digilockerUrl);
     } catch (err) {
       setAadhaarError(err.message || 'Could not start Digilocker verification. Try again.');
+      setAadhaarSubmitting(false);
+    }
+  };
+
+  const handleConfirmDigilockerNumber = async () => {
+    if (aadhaarSubmitting) return;
+    if (digilockerAadhaarError) {
+      setAadhaarError(digilockerAadhaarError);
+      return;
+    }
+    setAadhaarSubmitting(true);
+    setAadhaarError('');
+    try {
+      const result = await api.confirmDigilockerAadhaarNumber({
+        mobile,
+        employeeId,
+        aadhaarNumber: aadhaarDigits(digilockerAadhaar),
+      });
+      const ok = await applyAadhaarVerificationResult(result);
+      if (ok) setAadhaarPhase(null);
+    } catch (err) {
+      setAadhaarError(err.message || 'Could not confirm the Aadhaar number. Try again.');
+    } finally {
       setAadhaarSubmitting(false);
     }
   };
@@ -4431,7 +4504,7 @@ export default function OnboardingForm() {
       } catch (err) {
         if (cancelled) return;
         setAadhaarResumeFlow(false);
-        setAadhaarPhase('digilocker');
+        setAadhaarPhase(err.code === 'AADHAAR_LAST4_MISMATCH' ? 'fix_number' : 'digilocker');
         setAadhaarError(err.message || 'Could not complete Digilocker verification. Please try again.');
         clearDigilockerQueryParams();
       } finally {
@@ -4737,19 +4810,54 @@ export default function OnboardingForm() {
                       ) : (
                         <>
                           <p className="mb-4 text-sm text-slate-600">
-                            Verify your Aadhaar securely through Digilocker. You will be redirected to Digilocker to
-                            share your Aadhaar details, then returned here automatically.
+                            Enter your 12-digit Aadhaar number, then verify it securely through Digilocker. You will be
+                            redirected to Digilocker to share your Aadhaar details, then returned here automatically.
                           </p>
+                          <DigilockerAadhaarInput
+                            value={digilockerAadhaar}
+                            onChange={setDigilockerAadhaar}
+                            error={digilockerAadhaarError}
+                          />
                           <button
                             type="button"
                             onClick={handleStartAadhaarDigilocker}
-                            disabled={aadhaarSubmitting}
+                            disabled={aadhaarSubmitting || Boolean(digilockerAadhaarError)}
                             className="mt-2 w-full min-h-[48px] rounded-xl bg-indigo-600 py-3.5 text-base font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
                           >
                             {aadhaarSubmitting ? 'Opening Digilocker...' : 'Verify via Digilocker'}
                           </button>
                         </>
                       )}
+                    </>
+                  )}
+
+                  {!aadhaarResumeFlow && aadhaarPhase === 'fix_number' && !digilockerCompleting && (
+                    <>
+                      <p className="mb-4 text-sm text-slate-600">
+                        Your DigiLocker details were received. Enter the 12-digit number printed on that same Aadhaar
+                        card to finish verification.
+                      </p>
+                      <DigilockerAadhaarInput
+                        value={digilockerAadhaar}
+                        onChange={setDigilockerAadhaar}
+                        error={digilockerAadhaarError}
+                      />
+                      <button
+                        type="button"
+                        onClick={handleConfirmDigilockerNumber}
+                        disabled={aadhaarSubmitting || Boolean(digilockerAadhaarError)}
+                        className="mt-2 w-full min-h-[48px] rounded-xl bg-indigo-600 py-3.5 text-base font-semibold text-white disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {aadhaarSubmitting ? 'Checking...' : 'Confirm Aadhaar number'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleStartAadhaarDigilocker}
+                        disabled={aadhaarSubmitting || Boolean(digilockerAadhaarError)}
+                        className="mt-3 w-full min-h-[44px] rounded-xl border border-slate-300 bg-white py-3 text-sm font-semibold text-slate-700 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        Verify via Digilocker again
+                      </button>
                     </>
                   )}
 

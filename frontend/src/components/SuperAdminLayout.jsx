@@ -554,7 +554,7 @@ function SuperAdminLayoutInner() {
               <span className="truncate">Back to Clients</span>
             </button>
           ) : (
-            <span className="min-w-0 truncate text-sm font-semibold text-slate-900">Staffing-Go</span>
+            <span className="min-w-0 truncate text-sm font-semibold text-slate-900">Staffio</span>
           )}
         </header>
 

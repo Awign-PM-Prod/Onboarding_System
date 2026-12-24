@@ -28,6 +28,8 @@ const ACTION_OPTIONS = [
   { value: 'EMPLOYEE_MOBILE_UPDATED', label: 'Employee mobile corrected' },
   { value: 'EMPLOYEE_NAME_UPDATED', label: 'Employee name updated from Aadhaar' },
   { value: 'EMPLOYEE_AADHAAR_ENTERED', label: 'Employee Aadhaar number entered' },
+  { value: 'EMPLOYEE_ID_UPDATED', label: 'Employee ID updated' },
+  { value: 'EMPLOYEE_BULK_UPDATE', label: 'Bulk Employee ID / LWD update' },
   { value: 'ROLE_DETAILS_SET', label: 'Role details set' },
   { value: 'ONBOARDING_INITIATED', label: 'Onboarding initiated' },
   { value: 'JOINING_STATUS_UPDATED', label: 'Joining status updated' },
