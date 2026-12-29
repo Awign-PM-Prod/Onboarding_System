@@ -6,9 +6,6 @@ const TEMPLATE_ID = "1107160412653314461";
 const SENDER_ID = "IAWIGN";
 const CHANNEL = "telspiel_product";
 const CALLER_ID = "staffing_go";
-/** Fixed Awign SMS app identifiers (not secrets) — same as curl example headers. */
-const AWIGN_SMS_CLIENT = "6Ok5D1iEP4zcV8S25HJmNA";
-const AWIGN_SMS_UID = "110986717252553637625";
 const MESSAGE_TEMPLATE =
   "{#var#} is the OTP for your verification.\n\nCheers!\nTeam AWIGN";
 
@@ -26,6 +23,14 @@ function normalizeMobile10(raw: string) {
   const local = digits.length >= 10 ? digits.slice(-10) : digits;
   if (local.length !== 10) return null;
   return local;
+}
+
+/** Awign SMS app identifiers (client / uid headers), set as Supabase secrets with the access token. */
+function readSmsAppIds() {
+  return {
+    client: String(Deno.env.get("AWIGN_SMS_CLIENT") ?? "").trim(),
+    uid: String(Deno.env.get("AWIGN_SMS_UID") ?? "").trim(),
+  };
 }
 
 function readAccessToken() {
@@ -51,6 +56,14 @@ serve(async (req) => {
     return json(500, {
       error: "Missing Mobile_OTP_KEY (or mobile_otp) secret.",
     });
+  }
+  const smsApp = readSmsAppIds();
+  const missingIds = [
+    !smsApp.client && "AWIGN_SMS_CLIENT",
+    !smsApp.uid && "AWIGN_SMS_UID",
+  ].filter(Boolean);
+  if (missingIds.length) {
+    return json(500, { error: `SMS secret not set: ${missingIds.join(", ")}.` });
   }
   if (
     accessToken.toLowerCase().includes("curl ") ||
@@ -88,8 +101,8 @@ serve(async (req) => {
       headers: {
         "Content-Type": "application/json",
         "access-token": accessToken,
-        client: AWIGN_SMS_CLIENT,
-        uid: AWIGN_SMS_UID,
+        client: smsApp.client,
+        uid: smsApp.uid,
         "x-caller-id": CALLER_ID,
       },
       body: JSON.stringify({

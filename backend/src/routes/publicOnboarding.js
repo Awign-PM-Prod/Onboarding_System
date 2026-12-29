@@ -400,8 +400,6 @@ const AWIGN_SMS_TEMPLATE_ID = '1107160412653314461';
 const AWIGN_SMS_SENDER_ID = 'IAWIGN';
 const AWIGN_SMS_CHANNEL = 'telspiel_product';
 const AWIGN_SMS_CALLER_ID = 'staffing_go';
-const AWIGN_SMS_CLIENT = '6Ok5D1iEP4zcV8S25HJmNA';
-const AWIGN_SMS_UID = '110986717252553637625';
 const AWIGN_SMS_MESSAGE_TEMPLATE =
   '{#var#} is the OTP for your verification.\n\nCheers!\nTeam AWIGN';
 
@@ -432,14 +430,24 @@ async function invokeSendMobileOtpEdge({ mobile, otp, name }) {
   }
 
   if (accessToken) {
+    // Awign SMS app identifiers, set in backend/.env alongside Mobile_OTP_KEY.
+    const smsClient = String(process.env.AWIGN_SMS_CLIENT ?? '').trim();
+    const smsUid = String(process.env.AWIGN_SMS_UID ?? '').trim();
+    const missing = [!smsClient && 'AWIGN_SMS_CLIENT', !smsUid && 'AWIGN_SMS_UID'].filter(Boolean);
+    if (missing.length) {
+      console.error(`[public/onboarding] SMS not sent: ${missing.join(', ')} not set in backend env`);
+      const err = new Error('Could not send the OTP right now. Please try again later.');
+      err.statusCode = 503;
+      throw err;
+    }
     const message = AWIGN_SMS_MESSAGE_TEMPLATE.replace('{#var#}', String(otp).replace(/\D/g, ''));
     const resp = await fetch(AWIGN_SMS_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'access-token': accessToken,
-        client: AWIGN_SMS_CLIENT,
-        uid: AWIGN_SMS_UID,
+        client: smsClient,
+        uid: smsUid,
         'x-caller-id': AWIGN_SMS_CALLER_ID,
       },
       body: JSON.stringify({
