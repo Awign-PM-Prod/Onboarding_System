@@ -25,6 +25,7 @@ import {
   formatEmployeeStatusLabel,
 } from '../lib/formatLabels';
 import { salaryActionForEmployee } from '../lib/formatPay';
+import { canPmReuploadBankDocOnList } from '../lib/pmBankDocReupload';
 import {
   DIRECTORY_STATUS_OPTIONS,
   TESTING_FORM_STATUS_OPTIONS,
@@ -193,6 +194,9 @@ export default function PmClientDetail() {
   const [responseModalPreviousRejectedFields, setResponseModalPreviousRejectedFields] = useState([]);
   const [responseModalLoading, setResponseModalLoading] = useState(false);
   const [responseModalError, setResponseModalError] = useState('');
+  const [reuploadingBankDoc, setReuploadingBankDoc] = useState(false);
+  const bankKycReuploadInputRef = useRef(null);
+  const bankKycReuploadEmployeeRef = useRef(null);
   const [responseDecisionLoading, setResponseDecisionLoading] = useState(false);
   const [joiningBulkStatus, setJoiningBulkStatus] = useState('');
   const [responsesExportLoading, setResponsesExportLoading] = useState(false);
@@ -958,6 +962,49 @@ export default function PmClientDetail() {
       aadhaarNumber
     });
     setResponseModalForm((prev) => (prev ? { ...prev, aadhaar_number: data.aadhaar_number } : prev));
+  };
+
+  const handleReuploadBankDoc = async (file) => {
+    if (!responseModalEmployee) return;
+    setReuploadingBankDoc(true);
+    try {
+      await api.reuploadEmployeeBankPassbook({
+        clientId: id,
+        employeeId: responseModalEmployee.id,
+        file
+      });
+      const data = await api.getEmployeeJobAppForm({ clientId: id, employeeId: responseModalEmployee.id });
+      setResponseModalForm(data.form);
+    } finally {
+      setReuploadingBankDoc(false);
+    }
+  };
+
+  const openBankKycReuploadPicker = (row) => {
+    bankKycReuploadEmployeeRef.current = row;
+    bankKycReuploadInputRef.current?.click();
+  };
+
+  const handleListBankKycReupload = async (file) => {
+    const employee = bankKycReuploadEmployeeRef.current;
+    if (!employee || !file) return;
+    setReuploadingBankDoc(true);
+    setError(null);
+    try {
+      await api.reuploadEmployeeBankPassbook({
+        clientId: id,
+        employeeId: employee.id,
+        file
+      });
+      setToast(`Bank KYC re-uploaded for ${employee.name || 'employee'}.`);
+      setTimeout(() => setToast(null), 3500);
+      await softRefresh({ force: true });
+    } catch (err) {
+      setError(err.message || 'Could not re-upload bank document.');
+    } finally {
+      setReuploadingBankDoc(false);
+      bankKycReuploadEmployeeRef.current = null;
+    }
   };
 
   const handleResponseDecision = async (decisionPayload) => {
@@ -2547,6 +2594,16 @@ export default function PmClientDetail() {
           }
           secondaryActionLabel={activeTab === 'employee_directory' ? 'Exit' : null}
           onSecondaryRowAction={activeTab === 'employee_directory' ? openExitModal : null}
+          showBankKycReupload={
+            profile?.role === 'PROGRAM_MANAGER' &&
+            activeTab === 'testing' &&
+            testingSubtab === 'employees'
+          }
+          bankKycReuploadForRow={(row) =>
+            canPmReuploadBankDocOnList({ role: profile?.role, row })
+          }
+          onBankKycReupload={openBankKycReuploadPicker}
+          bankKycReuploadDisabled={reuploadingBankDoc}
           showSalaryAction={activeTab !== 'pending'}
           salaryActionForRow={(row) =>
             salaryActionForEmployee(row, {
@@ -3081,6 +3138,22 @@ export default function PmClientDetail() {
           </ModalOverlay>
         )}
 
+        <input
+          ref={bankKycReuploadInputRef}
+          type="file"
+          className="hidden"
+          accept="image/*,.pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          onChange={async (event) => {
+            const file = event.target.files?.[0];
+            event.target.value = '';
+            if (!file) {
+              bankKycReuploadEmployeeRef.current = null;
+              return;
+            }
+            await handleListBankKycReupload(file);
+          }}
+        />
+
         <EmployeeFormResponseModal
           open={responseModalOpen}
           onClose={closeResponseModal}
@@ -3093,6 +3166,9 @@ export default function PmClientDetail() {
           deciding={responseDecisionLoading}
           onSaveAadhaarNumber={handleSaveAadhaarNumber}
           dualApprove={profile?.role === 'SUPER_ADMIN'}
+          reviewerRole={profile?.role ?? null}
+          onReuploadBankDoc={profile?.role === 'PROGRAM_MANAGER' ? handleReuploadBankDoc : null}
+          reuploadingBankDoc={reuploadingBankDoc}
         />
           </div>
         </div>

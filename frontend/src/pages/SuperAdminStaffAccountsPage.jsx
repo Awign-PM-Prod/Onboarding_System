@@ -2,9 +2,11 @@ import { useEffect, useMemo, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { api } from '../lib/api';
 import AllocateClientsModal from '../components/AllocateClientsModal';
+import AllocatePmClientsModal from '../components/AllocatePmClientsModal';
 import ModalOverlay from '../components/ModalOverlay';
 import { ACTION_BTN_PRIMARY } from '../lib/actionButtonStyles';
 import { clientCountForLead, clientsWithoutActiveLead } from '../lib/payrollLeadAllocation';
+import { clientCountForPm, clientsWithoutActivePm } from '../lib/programManagerAllocation';
 
 function roleLabel(role) {
   if (role === 'PROGRAM_MANAGER') return 'Program Manager';
@@ -96,6 +98,9 @@ export default function SuperAdminStaffAccountsPage() {
   const [allocationClients, setAllocationClients] = useState(null);
   const [allocationError, setAllocationError] = useState('');
   const [allocateLead, setAllocateLead] = useState(null);
+  const [pmAllocationClients, setPmAllocationClients] = useState(null);
+  const [pmAllocationError, setPmAllocationError] = useState('');
+  const [allocatePm, setAllocatePm] = useState(null);
 
   const [resendingId, setResendingId] = useState(null);
   const [resendError, setResendError] = useState('');
@@ -115,10 +120,22 @@ export default function SuperAdminStaffAccountsPage() {
     }
   };
 
+  const loadPmAllocations = async () => {
+    setPmAllocationError('');
+    try {
+      const data = await api.listProgramManagerAllocations();
+      setPmAllocationClients(Array.isArray(data?.clients) ? data.clients : []);
+    } catch (err) {
+      setPmAllocationError(err.message || 'Could not load Program Manager allocations.');
+      setPmAllocationClients(null);
+    }
+  };
+
   const load = async () => {
     setLoading(true);
     setError('');
     loadAllocations();
+    loadPmAllocations();
     try {
       const [staff, requests] = await Promise.all([
         api.listSuperAdminStaffUsers(),
@@ -172,8 +189,18 @@ export default function SuperAdminStaffAccountsPage() {
     [allocationClients]
   );
 
+  const clientsWithoutPm = useMemo(
+    () => clientsWithoutActivePm(pmAllocationClients ?? []),
+    [pmAllocationClients]
+  );
+
   const openAllocate = (user) => {
     setAllocateLead(user);
+    setSuccess('');
+  };
+
+  const openAllocatePm = (user) => {
+    setAllocatePm(user);
     setSuccess('');
   };
 
@@ -186,6 +213,17 @@ export default function SuperAdminStaffAccountsPage() {
     );
     setAllocateLead(null);
     await loadAllocations();
+  };
+
+  const handlePmAllocationSaved = async (result) => {
+    const parts = [];
+    if (result?.added) parts.push(`${result.added} added`);
+    if (result?.removed) parts.push(`${result.removed} removed`);
+    setSuccess(
+      `Clients updated for ${allocatePm.name || allocatePm.email}${parts.length ? ` (${parts.join(', ')})` : ''}.`
+    );
+    setAllocatePm(null);
+    await loadPmAllocations();
   };
 
   const handleResendInvite = async (user) => {
@@ -334,8 +372,8 @@ export default function SuperAdminStaffAccountsPage() {
         <div className="min-w-0 flex-1">
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Staff Accounts</h1>
           <p className="mt-1 text-sm text-slate-500">
-            Invite Program Managers and Payroll Leads by email, allocate clients to Payroll Leads, fulfill
-            password reset requests, and revoke portal access.
+            Invite Program Managers and Payroll Leads by email, allocate clients to Program Managers and
+            Payroll Leads, fulfill password reset requests, and revoke portal access.
           </p>
         </div>
         <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto">
@@ -399,6 +437,15 @@ export default function SuperAdminStaffAccountsPage() {
         </div>
       )}
 
+      {pmAllocationError && !loading && (
+        <div className="mb-4 flex items-center justify-between rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">
+          <span>Program Manager allocations could not be loaded: {pmAllocationError}</span>
+          <button type="button" onClick={loadPmAllocations} className="text-sm underline">
+            Retry
+          </button>
+        </div>
+      )}
+
       {!loading && !error && unallocatedClients.length > 0 && (
         <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
           <p className="font-semibold">
@@ -410,6 +457,21 @@ export default function SuperAdminStaffAccountsPage() {
           </p>
           <p className="mt-2 max-h-24 overflow-y-auto text-amber-900">
             {unallocatedClients.map((c) => c.client_name).join(', ')}
+          </p>
+        </div>
+      )}
+
+      {!loading && !error && clientsWithoutPm.length > 0 && (
+        <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
+          <p className="font-semibold">
+            {clientsWithoutPm.length} active client{clientsWithoutPm.length !== 1 ? 's have' : ' has'} no
+            active Program Manager
+          </p>
+          <p className="mt-0.5 text-amber-800">
+            Use “Allocate clients” on a Program Manager below.
+          </p>
+          <p className="mt-2 max-h-24 overflow-y-auto text-amber-900">
+            {clientsWithoutPm.map((c) => c.client_name).join(', ')}
           </p>
         </div>
       )}
@@ -517,6 +579,8 @@ export default function SuperAdminStaffAccountsPage() {
                     <td className="px-4 py-3 tabular-nums text-slate-700">
                       {user.role === 'PAYROLL_LEAD' && allocationClients ? (
                         clientCountForLead(allocationClients, user.id)
+                      ) : user.role === 'PROGRAM_MANAGER' && pmAllocationClients ? (
+                        clientCountForPm(pmAllocationClients, user.id)
                       ) : (
                         <span className="text-slate-400">—</span>
                       )}
@@ -550,6 +614,15 @@ export default function SuperAdminStaffAccountsPage() {
                           <button
                             type="button"
                             onClick={() => openAllocate(user)}
+                            className="whitespace-nowrap rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-800 hover:bg-indigo-100"
+                          >
+                            Allocate clients
+                          </button>
+                        )}
+                        {user.role === 'PROGRAM_MANAGER' && user.status === 'ACTIVE' && pmAllocationClients && (
+                          <button
+                            type="button"
+                            onClick={() => openAllocatePm(user)}
                             className="whitespace-nowrap rounded-lg border border-indigo-300 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-800 hover:bg-indigo-100"
                           >
                             Allocate clients
@@ -607,6 +680,15 @@ export default function SuperAdminStaffAccountsPage() {
           clients={allocationClients}
           onClose={() => setAllocateLead(null)}
           onSaved={handleAllocationSaved}
+        />
+      )}
+
+      {allocatePm && pmAllocationClients && (
+        <AllocatePmClientsModal
+          pm={allocatePm}
+          clients={pmAllocationClients}
+          onClose={() => setAllocatePm(null)}
+          onSaved={handlePmAllocationSaved}
         />
       )}
 

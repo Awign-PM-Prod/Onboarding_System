@@ -316,7 +316,7 @@ function SuperAdminLayoutInner() {
     {
       id: 'mail-tracker',
       to: '/super-admin/mail-tracker',
-      label: 'Mail Tracker',
+      label: 'Communication tracker',
       active: isMailTrackerPage,
       icon: <IconMail className="h-full w-full" />,
       onClick: () => setPanelOpenPersist(false)

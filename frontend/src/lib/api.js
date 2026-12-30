@@ -345,6 +345,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ client_id: clientId, aadhaar_number: aadhaarNumber })
     }),
+  reuploadEmployeeBankPassbook: ({ clientId, employeeId, file }) => {
+    const fd = new FormData();
+    fd.append('client_id', clientId);
+    fd.append('file', file);
+    return uploadRequest(
+      `/api/employees/${encodeURIComponent(employeeId)}/bank-passbook`,
+      fd,
+      BANK_VERIFY_TIMEOUT_MS
+    );
+  },
   reviewEmployeeJobAppForm: ({ clientId, employeeId, payload }) =>
     request(`/api/employees/${encodeURIComponent(employeeId)}/form-review`, {
       method: 'POST',
@@ -796,6 +806,35 @@ export const api = {
     const qs = q.toString();
     return request(`/api/super-admin/mail-tracker${qs ? `?${qs}` : ''}`);
   },
+  getSuperAdminWhatsappTrackerStats: ({ from, to, message_type, send_kind } = {}) => {
+    const q = new URLSearchParams();
+    if (from) q.set('from', from);
+    if (to) q.set('to', to);
+    if (message_type) q.set('message_type', message_type);
+    if (send_kind) q.set('send_kind', send_kind);
+    const qs = q.toString();
+    return request(`/api/super-admin/communication-tracker/whatsapp/stats${qs ? `?${qs}` : ''}`);
+  },
+  listSuperAdminWhatsappTracker: ({
+    limit = 50,
+    cursor,
+    from,
+    to,
+    message_type,
+    send_kind,
+    status
+  } = {}) => {
+    const q = new URLSearchParams();
+    if (limit) q.set('limit', String(limit));
+    if (cursor) q.set('cursor', cursor);
+    if (from) q.set('from', from);
+    if (to) q.set('to', to);
+    if (message_type) q.set('message_type', message_type);
+    if (send_kind) q.set('send_kind', send_kind);
+    if (status) q.set('status', status);
+    const qs = q.toString();
+    return request(`/api/super-admin/communication-tracker/whatsapp${qs ? `?${qs}` : ''}`);
+  },
   // Offer letter templates (Super Admin)
   listOfferLetterTemplates: () => request('/api/super-admin/offer-letter-templates'),
   uploadOfferLetterTemplate: (file) => {
@@ -934,6 +973,12 @@ export const api = {
   listPayrollLeadAllocations: () => request('/api/super-admin/payroll-lead-allocations'),
   updatePayrollLeadClients: (userId, { add, remove }) =>
     request(`/api/super-admin/payroll-leads/${encodeURIComponent(userId)}/clients`, {
+      method: 'POST',
+      body: JSON.stringify({ add_client_ids: add, remove_client_ids: remove })
+    }),
+  listProgramManagerAllocations: () => request('/api/super-admin/program-manager-allocations'),
+  updateProgramManagerClients: (userId, { add, remove }) =>
+    request(`/api/super-admin/program-managers/${encodeURIComponent(userId)}/clients`, {
       method: 'POST',
       body: JSON.stringify({ add_client_ids: add, remove_client_ids: remove })
     }),

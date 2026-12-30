@@ -24,6 +24,7 @@ import { statusFromExitCode } from '../utils/attendanceLwd.js';
 import { applyAttendanceRowChanges, canUserEditSheet, removeEmployeesFromLaterSheets } from './attendance.js';
 import { invokeResendEmail } from '../utils/sendEmail.js';
 import { logMailSendEvents } from '../utils/mailSendEvents.js';
+import { logWhatsappSendEvents } from '../utils/whatsappSendEvents.js';
 import { fetchMinMonthlyWage } from '../utils/wageMinimums.js';
 import {
   getOfferLetterWithUrl,
@@ -57,8 +58,10 @@ import {
 } from '../utils/unlockTtl.js';
 import { isOnboardingTestIdentity } from '../utils/onboardingTestIdentity.js';
 import {
+  KYC_STATUS_NAME_MISMATCH,
   KYC_STATUS_PM_VERIFIED,
   clearedKycMismatchFields,
+  kycDocStatus,
   kycUnverifiedDocs,
   kycVerificationType,
 } from '../utils/kycNameMismatch.js';
@@ -69,6 +72,16 @@ import {
   checkAadhaarNumber,
   hasAadhaarNumber
 } from '../utils/aadhaarNumber.js';
+import { compressKycImageBuffer } from '../utils/kycImageCompress.js';
+import { ocrStoredBankPassbook } from '../utils/kycStoredBankOcr.js';
+import {
+  BANK_DOC_MAX_BYTES,
+  bankDocLooksLikeImage,
+  bankDocumentRecheckPatch,
+  isAllowedBankDocUpload,
+  pmBankDocReuploadError,
+  storagePathFromPublicUrl,
+} from '../utils/pmBankDocReupload.js';
 
 const router = Router();
 
@@ -76,6 +89,36 @@ const upload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 }
 });
+const bankPassbookUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: BANK_DOC_MAX_BYTES },
+  fileFilter: (_req, file, cb) => {
+    if (!isAllowedBankDocUpload(file)) {
+      cb(new Error('File must be an image, PDF, or Word document (.doc / .docx)'));
+      return;
+    }
+    cb(null, true);
+  },
+});
+
+function extForBankDocument(mime, originalname) {
+  const m = String(mime || '').toLowerCase();
+  if (m === 'application/pdf') return 'pdf';
+  if (m === 'application/msword') return 'doc';
+  if (m === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document') return 'docx';
+  const match = /\.([a-z0-9]+)$/i.exec(String(originalname || ''));
+  return match ? match[1].toLowerCase().slice(0, 8) : 'bin';
+}
+
+function contentTypeForBankDocument(mime, originalname) {
+  const m = String(mime || '').toLowerCase();
+  if (m && m !== 'application/octet-stream') return mime;
+  const ext = extForBankDocument(mime, originalname);
+  if (ext === 'pdf') return 'application/pdf';
+  if (ext === 'doc') return 'application/msword';
+  if (ext === 'docx') return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  return mime || 'application/octet-stream';
+}
 const SEND_ONBOARDING_EMAIL_EDGE_FUNCTION =
   process.env.SEND_ONBOARDING_EMAIL_EDGE_FUNCTION || 'send-onboarding-email';
 const SEND_ONBOARDING_WHATSAPP_EDGE_FUNCTION =
@@ -475,6 +518,50 @@ async function dispatchOnboardingFormNotifications(
       }));
     }
   }
+
+  const whatsappRows = [];
+  for (const item of skippedWhatsappRecipients) {
+    const emp = rowByEmployeeId.get(String(item.employee_id));
+    whatsappRows.push({
+      message_type: 'onboarding',
+      send_kind: kind,
+      status: 'skipped',
+      recipient_mobile: String(emp?.mobile ?? '').trim(),
+      recipient_name: String(emp?.name ?? '').trim() || null,
+      actor_user_id: actorUserId || null,
+      client_id: emp?.client_id || null,
+      employee_id: item.employee_id,
+      error: String(item.reason ?? 'skipped')
+    });
+  }
+  for (const item of whatsappSentRecipients) {
+    const emp = rowByEmployeeId.get(String(item.employee_id));
+    whatsappRows.push({
+      message_type: 'onboarding',
+      send_kind: kind,
+      status: 'sent',
+      recipient_mobile: String(item.to || emp?.mobile || '').trim(),
+      recipient_name: String(emp?.name ?? '').trim() || null,
+      actor_user_id: actorUserId || null,
+      client_id: emp?.client_id || null,
+      employee_id: item.employee_id
+    });
+  }
+  for (const item of whatsappFailedRecipients) {
+    const emp = rowByEmployeeId.get(String(item.employee_id));
+    whatsappRows.push({
+      message_type: 'onboarding',
+      send_kind: kind,
+      status: 'failed',
+      recipient_mobile: String(item.to || emp?.mobile || '').trim(),
+      recipient_name: String(emp?.name ?? '').trim() || null,
+      actor_user_id: actorUserId || null,
+      client_id: emp?.client_id || null,
+      employee_id: item.employee_id,
+      error: String(item.error ?? 'WhatsApp send failed')
+    });
+  }
+  await logWhatsappSendEvents(whatsappRows);
 
   return {
     emailed: emailedRecipients.length,
@@ -4896,6 +4983,144 @@ router.get('/:id/job-app-form', async (req, res, next) => {
   }
 });
 
+// PM replaces the bank document while waiting for review, or after PM / PL approval.
+router.post('/:id/bank-passbook', (req, res, next) => {
+  bankPassbookUpload.single('file')(req, res, (err) => {
+    if (err) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(400).json({ error: 'File must be 5 MB or smaller' });
+      }
+      return res.status(400).json({ error: err.message || 'Invalid upload' });
+    }
+    next();
+  });
+}, async (req, res, next) => {
+  try {
+    const employeeId = req.params.id;
+    const clientId = String(req.body?.client_id ?? '').trim();
+    if (!clientId) return res.status(400).json({ error: 'client_id is required.' });
+    if (!req.file?.buffer) return res.status(400).json({ error: 'No file uploaded' });
+
+    const owned = await fetchOwnedClient(req, clientId);
+    if (!owned) return res.status(403).json({ error: 'Not authorized for this client' });
+
+    const { data: emp, error: empErr } = await supabaseAdmin
+      .from('employees')
+      .select('id, client_id, name')
+      .eq('id', employeeId)
+      .maybeSingle();
+    if (empErr) throw empErr;
+    if (!emp || emp.client_id !== clientId) {
+      return res.status(404).json({ error: 'Employee not found for this client' });
+    }
+
+    const { data: form, error: formErr } = await supabaseAdmin
+      .from('job_app_form')
+      .select('*')
+      .eq('employee_id', employeeId)
+      .maybeSingle();
+    if (formErr) throw formErr;
+    if (!form) return res.status(404).json({ error: 'Application form not found for this employee' });
+
+    const eligibilityError = pmBankDocReuploadError({ role: req.user.role, form });
+    if (eligibilityError) return res.status(403).json({ error: eligibilityError });
+
+    const looksLikeImage = bankDocLooksLikeImage(req.file);
+    if (kycDocStatus(form, 'bank') === KYC_STATUS_NAME_MISMATCH && !looksLikeImage) {
+      return res.status(400).json({
+        error: 'Please upload a clear photo (JPG, PNG or WEBP) of the passbook front page or a cancelled cheque.',
+      });
+    }
+
+    let storedBuffer;
+    let contentType;
+    let ext;
+    if (!looksLikeImage) {
+      storedBuffer = req.file.buffer;
+      ext = extForBankDocument(req.file.mimetype, req.file.originalname);
+      contentType = contentTypeForBankDocument(req.file.mimetype, req.file.originalname);
+    } else {
+      let compressed;
+      try {
+        compressed = await compressKycImageBuffer(req.file.buffer);
+      } catch (compressErr) {
+        return res.status(400).json({
+          error: compressErr.message || 'Could not process image. Try a clearer photo.',
+        });
+      }
+      storedBuffer = compressed.buffer;
+      contentType = compressed.contentType;
+      ext = compressed.ext;
+    }
+
+    const objectPath = `onboarding/${emp.id}/bank_passbook/${Date.now()}.${ext}`;
+    const { error: upErr } = await supabaseAdmin.storage
+      .from('kyc-documents')
+      .upload(objectPath, storedBuffer, { contentType, upsert: false });
+    if (upErr) throw upErr;
+
+    const { data: pub } = supabaseAdmin.storage.from('kyc-documents').getPublicUrl(objectPath);
+    const publicUrl = pub?.publicUrl;
+    if (!publicUrl) return res.status(500).json({ error: 'Could not resolve file URL' });
+
+    let ocr = null;
+    if (looksLikeImage) {
+      try {
+        ocr = await ocrStoredBankPassbook(publicUrl);
+      } catch (ocrErr) {
+        console.warn('[pm-bank-reupload] OCR failed', {
+          employeeId,
+          error: ocrErr?.message || ocrErr,
+        });
+      }
+    }
+
+    const patch = {
+      ...bankDocumentRecheckPatch({
+        form,
+        newUrl: publicUrl,
+        isImage: looksLikeImage,
+        ocr,
+      }),
+      updated_at: new Date().toISOString(),
+    };
+
+    const { data: updatedForm, error: updErr } = await supabaseAdmin
+      .from('job_app_form')
+      .update(patch)
+      .eq('id', form.id)
+      .select()
+      .maybeSingle();
+    if (updErr) throw updErr;
+
+    const previousPath = storagePathFromPublicUrl(form.kyc_bank_passbook_url);
+    if (previousPath) {
+      const { error: removeErr } = await supabaseAdmin.storage.from('kyc-documents').remove([previousPath]);
+      if (removeErr) {
+        console.warn('[pm-bank-reupload] Could not delete previous bank document', {
+          employeeId,
+          error: removeErr.message || removeErr,
+        });
+      }
+    }
+
+    await logOrgActivityFromReq(req, {
+      action: 'EMPLOYEE_BANK_DOC_REUPLOADED',
+      entityType: 'employee',
+      entityId: employeeId,
+      clientId,
+      summary: `Re-uploaded bank document for ${emp.name || employeeId}`,
+      metadata: {
+        new_url: publicUrl,
+      },
+    });
+
+    return res.json({ form: updatedForm, url: publicUrl });
+  } catch (err) {
+    next(err);
+  }
+});
+
 // PM, allocated PL or Super Admin enters the number from the uploaded Aadhaar card.
 router.post('/:id/aadhaar-number', async (req, res, next) => {
   try {
@@ -5689,6 +5914,24 @@ router.put('/:id/mobile', async (req, res, next) => {
     const whatsapp = row.onboarding_initiated
       ? await resendOnboardingWhatsapp(updated)
       : { status: 'not_applicable' };
+
+    if (row.onboarding_initiated) {
+      await logWhatsappSendEvents([
+        {
+          message_type: 'mobile_correction',
+          send_kind: 'resend',
+          status: whatsapp.status === 'sent' || whatsapp.status === 'failed' || whatsapp.status === 'skipped'
+            ? whatsapp.status
+            : 'failed',
+          recipient_mobile: String(updated?.mobile ?? mobile).trim(),
+          recipient_name: String(updated?.name ?? row.name ?? '').trim() || null,
+          actor_user_id: req.user?.id ?? null,
+          client_id: row.client_id,
+          employee_id: employeeId,
+          error: whatsapp.error || whatsapp.reason || null
+        }
+      ]);
+    }
 
     await logOrgActivityFromReq(req, {
       action: 'EMPLOYEE_MOBILE_UPDATED',

@@ -5,6 +5,7 @@
  * Pure / injectable: the route supplies data, a fetchFile(source) function and a write(chunk) sink.
  */
 import { Zip, ZipDeflate, ZipPassThrough, strToU8 } from 'fflate';
+import { compressBankDocForDownload, isBankPassbookEntry } from './bankDocDownloadCompress.js';
 import { OFFER_LETTER_BUCKET } from './offerLetterStorage.js';
 
 /**
@@ -247,12 +248,25 @@ export async function writeKycZip({ entries, fetchFile, write, waitForDrain, con
       missing.push(`${task.entryName}: ${outcome.err?.message || String(outcome.err)}`);
       continue;
     }
-    const { data } = outcome;
+    let { data } = outcome;
     if (!(data instanceof Uint8Array) || data.length === 0) {
       missing.push(`${task.entryName}: empty file`);
       continue;
     }
-    const entry = new ZipPassThrough(task.entryName);
+    let entryName = task.entryName;
+    if (isBankPassbookEntry(entryName)) {
+      try {
+        const compressed = await compressBankDocForDownload(data, entryName.split('/').pop());
+        if (compressed?.buffer?.length) {
+          data = compressed.buffer;
+          const folder = entryName.slice(0, entryName.lastIndexOf('/'));
+          entryName = folder ? `${folder}/${compressed.fileName}` : compressed.fileName;
+        }
+      } catch (err) {
+        console.warn('[kyc-zip] bank document compression skipped:', err?.message || err);
+      }
+    }
+    const entry = new ZipPassThrough(entryName);
     zip.add(entry);
     entry.push(data, true);
     if (zipError) throw zipError;

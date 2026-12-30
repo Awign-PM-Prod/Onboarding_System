@@ -3,6 +3,11 @@ import { api } from '../lib/api';
 import DatePicker from '../components/DatePicker';
 import { FilterSelect } from '../components/SuperAdminDateRangeFilters';
 import {
+  COMMUNICATION_CHANNELS,
+  recipientContact,
+  typeOptionsForChannel
+} from '../lib/communicationTracker';
+import {
   MONTH_OPTIONS,
   buildYearOptions,
   resolveMailTrackerDateRange,
@@ -14,14 +19,6 @@ const PERIOD_OPTIONS = [
   { value: 'day', label: 'Day' },
   { value: 'month', label: 'Month' },
   { value: 'year', label: 'Year' }
-];
-
-const TYPE_OPTIONS = [
-  { value: '', label: 'All types' },
-  { value: 'onboarding', label: 'Onboarding' },
-  { value: 'staff_invite', label: 'Staff invite' },
-  { value: 'offer_letter', label: 'Offer letter' },
-  { value: 'offer_letter_signed', label: 'Offer letter signed' }
 ];
 
 const KIND_OPTIONS = [
@@ -41,7 +38,8 @@ const TYPE_LABELS = {
   onboarding: 'Onboarding',
   staff_invite: 'Staff invite',
   offer_letter: 'Offer letter',
-  offer_letter_signed: 'Offer letter signed'
+  offer_letter_signed: 'Offer letter signed',
+  mobile_correction: 'Mobile correction'
 };
 
 const KIND_LABELS = {
@@ -117,6 +115,7 @@ function TypeBreakdown({ title, stats }) {
 
 export default function SuperAdminMailTrackerPage() {
   const yearOptions = useMemo(() => buildYearOptions(), []);
+  const [channel, setChannel] = useState('email');
   const [period, setPeriod] = useState('');
   const [day, setDay] = useState(() => toYmd(new Date()));
   const [month, setMonth] = useState(() => String(new Date().getMonth() + 1).padStart(2, '0'));
@@ -132,10 +131,18 @@ export default function SuperAdminMailTrackerPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
 
+  const typeOptions = useMemo(() => typeOptionsForChannel(channel), [channel]);
   const dateRange = useMemo(
     () => resolveMailTrackerDateRange({ period, day, month, year }),
     [day, month, period, year]
   );
+
+  const switchChannel = (next) => {
+    setChannel(next);
+    setMailType('');
+    setSendKind('');
+    setStatus('');
+  };
 
   const load = useCallback(
     async ({ append = false, cursor = null } = {}) => {
@@ -148,34 +155,62 @@ export default function SuperAdminMailTrackerPage() {
         const filters = {
           from: dateRange.from,
           to: dateRange.to,
-          mail_type: mailType || undefined,
           send_kind: sendKind || undefined
         };
         if (append) {
-          const data = await api.listSuperAdminMailTracker({
-            ...filters,
-            status: status || undefined,
-            limit: 50,
-            cursor: cursor || undefined
-          });
+          const data =
+            channel === 'whatsapp'
+              ? await api.listSuperAdminWhatsappTracker({
+                  ...filters,
+                  message_type: mailType || undefined,
+                  status: status || undefined,
+                  limit: 50,
+                  cursor: cursor || undefined
+                })
+              : await api.listSuperAdminMailTracker({
+                  ...filters,
+                  mail_type: mailType || undefined,
+                  status: status || undefined,
+                  limit: 50,
+                  cursor: cursor || undefined
+                });
           const rows = Array.isArray(data?.items) ? data.items : [];
           setItems((prev) => [...prev, ...rows]);
           setNextCursor(data?.next_cursor ?? null);
         } else {
-          const [statsData, listData] = await Promise.all([
-            api.getSuperAdminMailTrackerStats(filters),
-            api.listSuperAdminMailTracker({
-              ...filters,
-              status: status || undefined,
-              limit: 50
-            })
-          ]);
+          const [statsData, listData] = await Promise.all(
+            channel === 'whatsapp'
+              ? [
+                  api.getSuperAdminWhatsappTrackerStats({
+                    ...filters,
+                    message_type: mailType || undefined
+                  }),
+                  api.listSuperAdminWhatsappTracker({
+                    ...filters,
+                    message_type: mailType || undefined,
+                    status: status || undefined,
+                    limit: 50
+                  })
+                ]
+              : [
+                  api.getSuperAdminMailTrackerStats({
+                    ...filters,
+                    mail_type: mailType || undefined
+                  }),
+                  api.listSuperAdminMailTracker({
+                    ...filters,
+                    mail_type: mailType || undefined,
+                    status: status || undefined,
+                    limit: 50
+                  })
+                ]
+          );
           setStats(statsData || null);
           setItems(Array.isArray(listData?.items) ? listData.items : []);
           setNextCursor(listData?.next_cursor ?? null);
         }
       } catch (err) {
-        setError(err.message || 'Could not load mail tracker.');
+        setError(err.message || 'Could not load communication tracker.');
         if (!append) {
           setStats(null);
           setItems([]);
@@ -185,24 +220,46 @@ export default function SuperAdminMailTrackerPage() {
         setLoadingMore(false);
       }
     },
-    [dateRange.from, dateRange.to, mailType, sendKind, status]
+    [channel, dateRange.from, dateRange.to, mailType, sendKind, status]
   );
 
   useEffect(() => {
     load({ append: false });
   }, [load]);
 
+  const typeKey = channel === 'whatsapp' ? 'message_type' : 'mail_type';
+
   return (
     <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 sm:py-8">
       <div className="mb-6">
-        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Mail Tracker</h1>
+        <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Communication tracker</h1>
         <p className="mt-1 text-sm text-slate-500">
-          Track onboarding and staff-invite emails with Send vs Resend. Counts start from when
-          tracking was enabled.
+          Track Email and WhatsApp sends with Send vs Resend. Counts start from when tracking was
+          enabled.
         </p>
       </div>
 
       <div className="mb-5 flex flex-wrap items-center gap-2">
+        <div
+          className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5"
+          role="group"
+          aria-label="Communication channel"
+        >
+          {COMMUNICATION_CHANNELS.map((option) => (
+            <button
+              key={option.value}
+              type="button"
+              onClick={() => switchChannel(option.value)}
+              className={`rounded-md px-3 py-1.5 text-sm font-medium ${
+                channel === option.value
+                  ? 'bg-slate-900 text-white'
+                  : 'text-slate-700 hover:bg-slate-50'
+              }`}
+            >
+              {option.label}
+            </button>
+          ))}
+        </div>
         <FilterSelect
           id="mail-period"
           value={period}
@@ -250,7 +307,7 @@ export default function SuperAdminMailTrackerPage() {
           id="mail-type"
           value={mailType}
           onChange={(e) => setMailType(e.target.value)}
-          options={TYPE_OPTIONS}
+          options={typeOptions}
           className="w-[10rem]"
         />
         <FilterSelect
@@ -286,10 +343,17 @@ export default function SuperAdminMailTrackerPage() {
           title="Onboarding"
           stats={stats?.by_type?.onboarding || { total: 0, send: 0, resend: 0 }}
         />
-        <TypeBreakdown
-          title="Staff invite"
-          stats={stats?.by_type?.staff_invite || { total: 0, send: 0, resend: 0 }}
-        />
+        {channel === 'whatsapp' ? (
+          <TypeBreakdown
+            title="Mobile correction"
+            stats={stats?.by_type?.mobile_correction || { total: 0, send: 0, resend: 0 }}
+          />
+        ) : (
+          <TypeBreakdown
+            title="Staff invite"
+            stats={stats?.by_type?.staff_invite || { total: 0, send: 0, resend: 0 }}
+          />
+        )}
       </div>
 
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
@@ -318,7 +382,7 @@ export default function SuperAdminMailTrackerPage() {
               {!loading && items.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
-                    No mail events in this range.
+                    No {channel === 'whatsapp' ? 'WhatsApp' : 'email'} events in this range.
                   </td>
                 </tr>
               ) : null}
@@ -328,14 +392,14 @@ export default function SuperAdminMailTrackerPage() {
                     {formatWhen(row.created_at)}
                   </td>
                   <td className="whitespace-nowrap px-4 py-3 text-slate-800">
-                    {TYPE_LABELS[row.mail_type] || row.mail_type || '—'}
+                    {TYPE_LABELS[row[typeKey]] || row[typeKey] || '—'}
                   </td>
                   <td className="whitespace-nowrap px-4 py-3 text-slate-800">
                     {KIND_LABELS[row.send_kind] || row.send_kind || '—'}
                   </td>
                   <td className="px-4 py-3 text-slate-800">
                     <div className="font-medium">{row.recipient_name || '—'}</div>
-                    <div className="text-xs text-slate-500">{row.recipient_email || '—'}</div>
+                    <div className="text-xs text-slate-500">{recipientContact(channel, row) || '—'}</div>
                   </td>
                   <td className="whitespace-nowrap px-4 py-3 text-slate-700">
                     {row.actor_name || '—'}
