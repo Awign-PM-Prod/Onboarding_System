@@ -25,8 +25,13 @@
     "smoke:employee-dump": "node scripts/smoke-employee-dump.mjs",
     "smoke:aadhaar-number": "node scripts/smoke-aadhaar-number.mjs",
     "smoke:pl-allocation": "node scripts/smoke-payroll-lead-allocation.mjs",
+    "smoke:pm-allocation": "node scripts/smoke-pm-client-allocation.mjs",
+    "smoke:communication-tracker": "node scripts/smoke-communication-tracker.mjs",
+    "smoke:activity-logs": "node scripts/smoke-activity-log-employees.mjs",
     "smoke:master-report": "node scripts/smoke-master-report.mjs",
     "smoke:kyc-zip": "node scripts/smoke-kyc-zip.mjs",
+    "smoke:bank-doc-download": "node scripts/smoke-bank-doc-download.mjs",
+    "smoke:pm-bank-reupload": "node scripts/smoke-pm-bank-doc-reupload.mjs",
     "smoke:aadhaar-name": "node scripts/smoke-aadhaar-name-sync.mjs",
     "smoke:pl-scope": "node scripts/smoke-pl-client-scope.mjs",
     "smoke:bulk-employee-update": "node scripts/smoke-bulk-employee-update.mjs"

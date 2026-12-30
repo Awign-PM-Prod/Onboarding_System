@@ -54,9 +54,26 @@ import {
 } from '../utils/kycZip.js';
 import { isNonComplianceClient } from '../utils/clientType.js';
 import {
+  allocateClientsToProgramManager,
   attachProgramManagersToClient,
-  fetchProgramManagersByClientIds
+  fetchProgramManagersByClientIds,
+  listClientIdsForProgramManager,
+  removeClientsFromProgramManager
 } from '../utils/clientProgramManagers.js';
+import {
+  clientIdsLosingLastPm,
+  describePmAllocationChange
+} from '../utils/programManagerAllocationCore.js';
+import {
+  attachActivityEmployees,
+  collectActivityEmployeeIds,
+  fetchEmployeesForActivity
+} from '../utils/activityLogEmployees.js';
+import {
+  applyWhatsappTrackerFilters,
+  parseWhatsappTrackerFilters,
+  summarizeWhatsappTrackerStats
+} from '../utils/whatsappSendEvents.js';
 import {
   allocateClientsToPayrollLead,
   fetchPayrollLeadsByClientIds,
@@ -926,11 +943,15 @@ router.get('/activity', async (req, res, next) => {
       for (const c of clients ?? []) clientNameById.set(c.id, c.client_name);
     }
 
+    const withClients = items.map((row) => ({
+      ...row,
+      client_name: row.client_id ? clientNameById.get(row.client_id) ?? null : null
+    }));
+    const employeeIds = [...new Set(withClients.flatMap((row) => collectActivityEmployeeIds(row)))];
+    const employees = employeeIds.length > 0 ? await fetchEmployeesForActivity(employeeIds) : [];
+
     res.json({
-      items: items.map((row) => ({
-        ...row,
-        client_name: row.client_id ? clientNameById.get(row.client_id) ?? null : null
-      })),
+      items: attachActivityEmployees(withClients, employees),
       next_cursor: nextCursor
     });
   } catch (err) {
@@ -1082,6 +1103,91 @@ router.get('/mail-tracker', async (req, res, next) => {
         client_name: row.client_id ? clientNameById.get(row.client_id) ?? null : null,
         actor_name: row.actor_user_id ? actorNameById.get(row.actor_user_id) ?? null : null
       })),
+      next_cursor: nextCursor
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+async function attachCommunicationNames(items) {
+  const clientIds = [...new Set(items.map((r) => r.client_id).filter(Boolean))];
+  const actorIds = [...new Set(items.map((r) => r.actor_user_id).filter(Boolean))];
+  const clientNameById = new Map();
+  const actorNameById = new Map();
+
+  if (clientIds.length > 0) {
+    const { data: clients, error: cErr } = await supabaseAdmin
+      .from('clients')
+      .select('id, client_name')
+      .in('id', clientIds);
+    if (cErr) throw cErr;
+    for (const c of clients ?? []) clientNameById.set(c.id, c.client_name);
+  }
+  if (actorIds.length > 0) {
+    const { data: actors, error: aErr } = await supabaseAdmin
+      .from('users')
+      .select('id, name, email')
+      .in('id', actorIds);
+    if (aErr) throw aErr;
+    for (const u of actors ?? []) {
+      actorNameById.set(u.id, u.name || u.email || null);
+    }
+  }
+
+  return items.map((row) => ({
+    ...row,
+    client_name: row.client_id ? clientNameById.get(row.client_id) ?? null : null,
+    actor_name: row.actor_user_id ? actorNameById.get(row.actor_user_id) ?? null : null
+  }));
+}
+
+// GET /api/super-admin/communication-tracker/whatsapp/stats
+router.get('/communication-tracker/whatsapp/stats', async (req, res, next) => {
+  try {
+    const parsed = parseWhatsappTrackerFilters(req.query);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+
+    let query = supabaseAdmin.from('whatsapp_send_events').select('message_type, send_kind, status');
+    query = applyWhatsappTrackerFilters(query, parsed);
+    const { data, error } = await query;
+    if (error) throw error;
+    res.json(summarizeWhatsappTrackerStats(data ?? []));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/super-admin/communication-tracker/whatsapp
+router.get('/communication-tracker/whatsapp', async (req, res, next) => {
+  try {
+    const parsed = parseWhatsappTrackerFilters(req.query);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
+    const cursor = String(req.query.cursor ?? '').trim() || null;
+
+    let query = supabaseAdmin
+      .from('whatsapp_send_events')
+      .select(
+        'id, created_at, message_type, send_kind, status, recipient_mobile, recipient_name, actor_user_id, client_id, employee_id, error'
+      )
+      .order('created_at', { ascending: false })
+      .limit(limit + 1);
+
+    query = applyWhatsappTrackerFilters(query, parsed);
+    if (cursor) query = query.lt('created_at', cursor);
+
+    const { data, error } = await query;
+    if (error) throw error;
+
+    const rows = data ?? [];
+    const hasMore = rows.length > limit;
+    const items = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor = hasMore ? items[items.length - 1]?.created_at ?? null : null;
+
+    res.json({
+      items: await attachCommunicationNames(items),
       next_cursor: nextCursor
     });
   } catch (err) {
@@ -1648,6 +1754,136 @@ router.post('/payroll-leads/:userId/clients', async (req, res, next) => {
         metadata: {
           target_user_id: userId,
           target_email: lead.email,
+          added_client_ids: plan.toAdd,
+          removed_client_ids: plan.toRemove
+        }
+      });
+    }
+
+    res.json({ ok: true, added: plan.toAdd.length, removed: plan.toRemove.length });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// GET /api/super-admin/program-manager-allocations — every client with its assigned Program Managers
+router.get('/program-manager-allocations', async (_req, res, next) => {
+  try {
+    const clients = await fetchAllRows(() =>
+      supabaseAdmin
+        .from('clients')
+        .select('id, client_name, contract_code, is_active')
+        .order('client_name', { ascending: true })
+        .order('id', { ascending: true })
+    );
+    const pmsByClient = await fetchProgramManagersByClientIds(clients.map((c) => c.id));
+    res.json({
+      clients: clients.map((c) => ({ ...c, program_managers: pmsByClient.get(c.id) ?? [] }))
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/super-admin/program-managers/:userId/clients — { add_client_ids, remove_client_ids }
+router.post('/program-managers/:userId/clients', async (req, res, next) => {
+  try {
+    const userId = String(req.params.userId ?? '').trim();
+    const add = req.body?.add_client_ids ?? [];
+    const remove = req.body?.remove_client_ids ?? [];
+    if (!isUuid(userId)) return res.status(404).json({ error: 'Program Manager not found.' });
+    if (![add, remove].every((ids) => Array.isArray(ids) && ids.every(isUuid))) {
+      return res.status(400).json({ error: 'add_client_ids and remove_client_ids must be lists of client ids.' });
+    }
+
+    const pm = await loadStaffUserForAccessChange(userId);
+    if (!pm || pm.role !== 'PROGRAM_MANAGER') {
+      return res.status(404).json({ error: 'Program Manager not found.' });
+    }
+    if (add.length) {
+      const [ready] = await filterUsersWithCompletedSetup([pm]);
+      if (pm.access_revoked_at || !ready) {
+        return res.status(409).json({
+          error: 'Clients can only be allocated to a Program Manager with an active account.'
+        });
+      }
+    }
+
+    let plan;
+    try {
+      plan = planAllocationChange({ current: await listClientIdsForProgramManager(userId), add, remove });
+    } catch (planErr) {
+      return res.status(400).json({ error: planErr.message });
+    }
+
+    const changed = await fetchAllRowsByIds(
+      (ids) =>
+        supabaseAdmin.from('clients').select('id, client_name, program_manager_id').in('id', ids).order('id', { ascending: true }),
+      [...plan.toAdd, ...plan.toRemove]
+    );
+    const nameById = new Map(changed.map((c) => [c.id, c.client_name]));
+    if (plan.toAdd.some((id) => !nameById.has(id)) || plan.toRemove.some((id) => !nameById.has(id))) {
+      return res.status(404).json({ error: 'One or more clients no longer exist. Reload and try again.' });
+    }
+
+    const beforeById = new Map(changed.map((c) => [c.id, c.program_manager_id]));
+    if (plan.toRemove.length) {
+      const pmsByClient = await fetchProgramManagersByClientIds(plan.toRemove);
+      const blockedIds = clientIdsLosingLastPm({
+        removeClientIds: plan.toRemove,
+        pmId: userId,
+        pmsByClient
+      });
+      if (blockedIds.length) {
+        const names = blockedIds.map((id) => nameById.get(id) || id);
+        return res.status(409).json({
+          error:
+            names.length === 1
+              ? `${names[0]} must keep at least one Program Manager.`
+              : `${names.join(', ')} must keep at least one Program Manager.`
+        });
+      }
+    }
+    await allocateClientsToProgramManager(userId, plan.toAdd);
+    const removed = await removeClientsFromProgramManager(userId, plan.toRemove);
+
+    const transferRows = [];
+    for (const clientId of plan.toAdd) {
+      transferRows.push({
+        client_id: clientId,
+        from_program_manager_id: beforeById.get(clientId) ?? null,
+        to_program_manager_id: userId,
+        transferred_by: req.user.id,
+        reason: 'Allocated from Staff Accounts'
+      });
+    }
+    for (const row of removed) {
+      if (!row.nextPrimary) continue;
+      transferRows.push({
+        client_id: row.clientId,
+        from_program_manager_id: userId,
+        to_program_manager_id: row.nextPrimary,
+        transferred_by: req.user.id,
+        reason: 'Removed from Staff Accounts'
+      });
+    }
+    if (transferRows.length) {
+      const { error: logErr } = await supabaseAdmin.from('client_pm_transfers').insert(transferRows);
+      if (logErr) throw logErr;
+    }
+
+    if (plan.toAdd.length || plan.toRemove.length) {
+      await logOrgActivityFromReq(req, {
+        action: 'PM_ASSIGNED',
+        entityType: 'users',
+        entityId: userId,
+        summary: describePmAllocationChange(pm.name || pm.email, {
+          added: plan.toAdd.map((id) => nameById.get(id)),
+          removed: plan.toRemove.map((id) => nameById.get(id) ?? id)
+        }),
+        metadata: {
+          target_user_id: userId,
+          target_email: pm.email,
           added_client_ids: plan.toAdd,
           removed_client_ids: plan.toRemove
         }

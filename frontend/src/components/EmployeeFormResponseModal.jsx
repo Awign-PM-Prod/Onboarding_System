@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import ModalOverlay from './ModalOverlay';
 import { Z_MODAL_NESTED } from '../lib/zIndex';
 import { isNonComplianceClient, isStatutoryOnboardingField } from '../lib/clientType';
@@ -7,6 +7,7 @@ import AadhaarNumberPanel from './AadhaarNumberPanel';
 import ZoomableImage from './ZoomableImage';
 import { canEditAadhaarNumber, hasAadhaarNumber } from '../lib/aadhaarNumber';
 import { kycVerificationType } from '../lib/kycVerification';
+import { canPmReuploadBankDoc } from '../lib/pmBankDocReupload';
 
 /** Field row that carries the verification-type badge for each KYC document. */
 const KYC_BADGE_FIELD_DOC = { kyc_pan_number: 'pan', kyc_account_number: 'bank' };
@@ -564,7 +565,10 @@ export default function EmployeeFormResponseModal({
   reviewMode = 'program_manager',
   pmApproverName = null,
   dualApprove = false,
-  onSaveAadhaarNumber
+  onSaveAadhaarNumber,
+  reviewerRole = null,
+  onReuploadBankDoc = null,
+  reuploadingBankDoc = false
 }) {
   const isPayrollMode = reviewMode === 'payroll';
   // No decision handler: a Payroll Lead viewing a client that is not allocated to them.
@@ -584,6 +588,8 @@ export default function EmployeeFormResponseModal({
   const [kycConfirmed, setKycConfirmed] = useState({});
   const [nameChangeConfirmed, setNameChangeConfirmed] = useState(false);
   const [correctingAadhaar, setCorrectingAadhaar] = useState(false);
+  const [bankReuploadError, setBankReuploadError] = useState('');
+  const bankReuploadInputRef = useRef(null);
 
   useEffect(() => {
     if (open) {
@@ -599,6 +605,7 @@ export default function EmployeeFormResponseModal({
       setKycConfirmed({});
       setNameChangeConfirmed(false);
       setCorrectingAadhaar(false);
+      setBankReuploadError('');
       setRejectConfirmOpen(false);
       setRejectReason('');
       setRejectConfirmError('');
@@ -680,6 +687,14 @@ export default function EmployeeFormResponseModal({
   // PM may approve without it; the Payroll Lead approval (and Super Admin's dual approval) needs it.
   const aadhaarBlocksApproval = aadhaarMissing && (isPayrollMode || dualApprove);
   const canEditAadhaar = Boolean(onSaveAadhaarNumber) && !isViewOnly && canEditAadhaarNumber(form);
+  const canReuploadBankDoc =
+    Boolean(onReuploadBankDoc) &&
+    canPmReuploadBankDoc({
+      role: reviewerRole,
+      form,
+      fieldKey: activeDocumentTab?.fieldKey
+    });
+  const bankNameMismatch = kycDocStatus(form, 'bank') === 'NAME_MISMATCH';
   const toggleNameChangeConfirmed = () => {
     setNameChangeConfirmed((prev) => !prev);
     setDecisionError('');
@@ -974,17 +989,59 @@ export default function EmployeeFormResponseModal({
                 <div className="space-y-3 p-4">
                   {activeDocumentTab &&
                     !isViewOnly &&
-                    PM_MARKABLE_FIELDS.has(activeDocumentTab.fieldKey) &&
-                    hasProvidedValue(activeDocumentTab.fieldKey, form?.[activeDocumentTab.fieldKey]) && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2">
-                        <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
-                          Verify {prettifyKey(activeDocumentTab.fieldKey)}
-                        </p>
-                        <FieldIncorrectToggle
-                          fieldLabel={prettifyKey(activeDocumentTab.fieldKey)}
-                          mark={fieldMarks[activeDocumentTab.fieldKey]}
-                          onToggle={() => setIncorrect(activeDocumentTab.fieldKey)}
-                        />
+                    ((PM_MARKABLE_FIELDS.has(activeDocumentTab.fieldKey) &&
+                      hasProvidedValue(activeDocumentTab.fieldKey, form?.[activeDocumentTab.fieldKey])) ||
+                      canReuploadBankDoc) && (
+                      <div className="space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2">
+                          <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                            Verify {prettifyKey(activeDocumentTab.fieldKey)}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {canReuploadBankDoc && (
+                              <>
+                                <input
+                                  ref={bankReuploadInputRef}
+                                  type="file"
+                                  className="hidden"
+                                  accept={
+                                    bankNameMismatch
+                                      ? '.jpg,.jpeg,.png,.webp,image/jpeg,image/jpg,image/png,image/webp'
+                                      : 'image/*,.pdf,.doc,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+                                  }
+                                  onChange={async (event) => {
+                                    const file = event.target.files?.[0];
+                                    event.target.value = '';
+                                    if (!file || !onReuploadBankDoc) return;
+                                    setBankReuploadError('');
+                                    try {
+                                      await onReuploadBankDoc(file);
+                                    } catch (err) {
+                                      setBankReuploadError(err.message || 'Could not re-upload bank document.');
+                                    }
+                                  }}
+                                />
+                                <button
+                                  type="button"
+                                  disabled={reuploadingBankDoc}
+                                  onClick={() => bankReuploadInputRef.current?.click()}
+                                  className="rounded border border-slate-300 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                                >
+                                  {reuploadingBankDoc ? 'Uploading...' : 'Re-upload'}
+                                </button>
+                              </>
+                            )}
+                            {PM_MARKABLE_FIELDS.has(activeDocumentTab.fieldKey) &&
+                              hasProvidedValue(activeDocumentTab.fieldKey, form?.[activeDocumentTab.fieldKey]) && (
+                                <FieldIncorrectToggle
+                                  fieldLabel={prettifyKey(activeDocumentTab.fieldKey)}
+                                  mark={fieldMarks[activeDocumentTab.fieldKey]}
+                                  onToggle={() => setIncorrect(activeDocumentTab.fieldKey)}
+                                />
+                              )}
+                          </div>
+                        </div>
+                        {bankReuploadError && <p className="text-xs text-rose-700">{bankReuploadError}</p>}
                       </div>
                     )}
 

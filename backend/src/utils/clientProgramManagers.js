@@ -1,5 +1,6 @@
 import { supabaseAdmin } from '../supabase.js';
 import { getPendingInviteUserIdSet } from './staffInvite.js';
+import { nextPrimaryProgramManagerId } from './programManagerAllocationCore.js';
 
 /** Normalize body.program_manager_ids and/or body.program_manager_id into a unique id list. */
 export function parseProgramManagerIds(body = {}) {
@@ -192,7 +193,9 @@ export async function fetchProgramManagersByClientIds(clientIds) {
 
   const { data, error } = await supabaseAdmin
     .from('client_program_managers')
-    .select('client_id, program_manager_id, program_manager:program_manager_id(id, name, email)')
+    .select(
+      'client_id, program_manager_id, program_manager:program_manager_id(id, name, email, access_revoked_at)'
+    )
     .in('client_id', ids);
   if (error) throw error;
 
@@ -202,14 +205,128 @@ export async function fetchProgramManagersByClientIds(clientIds) {
       ? {
           id: row.program_manager.id,
           name: row.program_manager.name ?? null,
-          email: row.program_manager.email ?? null
+          email: row.program_manager.email ?? null,
+          active: !row.program_manager.access_revoked_at
         }
-      : { id: row.program_manager_id, name: null, email: null };
+      : { id: row.program_manager_id, name: null, email: null, active: false };
     list.push(pm);
     byClient.set(row.client_id, list);
   }
 
+  const { data: legacy, error: lErr } = await supabaseAdmin
+    .from('clients')
+    .select('id, program_manager_id, program_manager:program_manager_id(id, name, email, access_revoked_at)')
+    .in('id', ids);
+  if (lErr) throw lErr;
+  for (const row of legacy ?? []) {
+    if (!row.program_manager_id) continue;
+    const list = byClient.get(row.id) ?? [];
+    if (list.some((pm) => pm.id === row.program_manager_id)) continue;
+    list.push(
+      row.program_manager
+        ? {
+            id: row.program_manager.id,
+            name: row.program_manager.name ?? null,
+            email: row.program_manager.email ?? null,
+            active: !row.program_manager.access_revoked_at
+          }
+        : { id: row.program_manager_id, name: null, email: null, active: false }
+    );
+    byClient.set(row.id, list);
+  }
+
   return byClient;
+}
+
+async function ensureLegacyProgramManagerOnClient(clientId) {
+  const { data: client, error } = await supabaseAdmin
+    .from('clients')
+    .select('id, program_manager_id')
+    .eq('id', clientId)
+    .maybeSingle();
+  if (error) throw error;
+  if (!client?.program_manager_id) return;
+  const { error: insErr } = await supabaseAdmin.from('client_program_managers').upsert(
+    { client_id: clientId, program_manager_id: client.program_manager_id },
+    { onConflict: 'client_id,program_manager_id', ignoreDuplicates: true }
+  );
+  if (insErr) throw insErr;
+}
+
+export async function allocateClientsToProgramManager(programManagerId, clientIds) {
+  if (!clientIds.length) return [];
+  for (const clientId of clientIds) {
+    await ensureLegacyProgramManagerOnClient(clientId);
+  }
+  const { error } = await supabaseAdmin.from('client_program_managers').upsert(
+    clientIds.map((client_id) => ({
+      client_id,
+      program_manager_id: programManagerId
+    })),
+    { onConflict: 'client_id,program_manager_id', ignoreDuplicates: true }
+  );
+  if (error) throw error;
+
+  const { data: clients, error: cErr } = await supabaseAdmin
+    .from('clients')
+    .select('id, program_manager_id')
+    .in('id', clientIds);
+  if (cErr) throw cErr;
+
+  const needsPrimary = (clients ?? []).filter((c) => !c.program_manager_id).map((c) => c.id);
+  if (needsPrimary.length) {
+    const { error: updErr } = await supabaseAdmin
+      .from('clients')
+      .update({ program_manager_id: programManagerId })
+      .in('id', needsPrimary);
+    if (updErr) throw updErr;
+  }
+  return clientIds;
+}
+
+export async function removeClientsFromProgramManager(programManagerId, clientIds) {
+  const results = [];
+  for (const clientId of clientIds) {
+    const { data: client, error: cErr } = await supabaseAdmin
+      .from('clients')
+      .select('id, program_manager_id')
+      .eq('id', clientId)
+      .maybeSingle();
+    if (cErr) throw cErr;
+    if (!client) continue;
+
+    await ensureLegacyProgramManagerOnClient(clientId);
+
+    const { error: delErr } = await supabaseAdmin
+      .from('client_program_managers')
+      .delete()
+      .eq('client_id', clientId)
+      .eq('program_manager_id', programManagerId);
+    if (delErr) throw delErr;
+
+    const { data: remainingRows, error: remErr } = await supabaseAdmin
+      .from('client_program_managers')
+      .select('program_manager_id')
+      .eq('client_id', clientId);
+    if (remErr) throw remErr;
+    const remainingIds = (remainingRows ?? []).map((r) => r.program_manager_id);
+    const nextPrimary = nextPrimaryProgramManagerId({
+      currentPrimaryId: client.program_manager_id,
+      remainingIds
+    });
+    if (!nextPrimary) {
+      const err = new Error('A client must keep at least one Program Manager.');
+      err.statusCode = 409;
+      throw err;
+    }
+    const { error: updErr } = await supabaseAdmin
+      .from('clients')
+      .update({ program_manager_id: nextPrimary })
+      .eq('id', clientId);
+    if (updErr) throw updErr;
+    results.push({ clientId, remainingIds, nextPrimary });
+  }
+  return results;
 }
 
 export function attachProgramManagersToClient(client, managers = []) {

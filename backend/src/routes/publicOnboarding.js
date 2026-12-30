@@ -14,6 +14,7 @@ import { compressKycImageBuffer } from '../utils/kycImageCompress.js';
 import { namesLikelyMatch } from '../utils/nameMatch.js';
 import { planNameUpdate } from '../utils/aadhaarNameSync.js';
 import { logOrgActivity } from '../utils/orgActivityLog.js';
+import { buildFormSubmissionActivity } from '../utils/activityLogEmployees.js';
 import {
   KYC_STATUS_NAME_MISMATCH,
   KYC_STATUS_VERIFIED,
@@ -3947,6 +3948,13 @@ router.patch('/job-app-form', async (req, res, next) => {
           { employeeId: emp.id, error: notifyErr?.message || notifyErr }
         );
       }
+
+      logOrgActivity(
+        buildFormSubmissionActivity({
+          employee: emp,
+          correctionResubmit: Boolean(correctionMode)
+        })
+      );
 
       return res.json({ form: await formWithClientFlags(data) });
     }

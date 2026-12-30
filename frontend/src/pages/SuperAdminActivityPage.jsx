@@ -5,13 +5,18 @@ import SuperAdminDateRangeFilters, {
   FilterSelect
 } from '../components/SuperAdminDateRangeFilters';
 import { resolveDashboardDateRange } from '../lib/superAdminDateRange';
+import {
+  activityDetailEmployeeFields,
+  formatActivityEmployeesSummary
+} from '../lib/activityLogEmployees';
 
 const ACTOR_ROLES = [
   { value: '', label: 'All roles' },
   { value: 'PAYROLL_LEAD', label: 'Payroll Lead' },
   { value: 'PROGRAM_MANAGER', label: 'Program Manager' },
   { value: 'SUPER_ADMIN', label: 'Super Admin' },
-  { value: 'PAYROLL_HEAD', label: 'Payroll Head' }
+  { value: 'PAYROLL_HEAD', label: 'Payroll Head' },
+  { value: 'EMPLOYEE', label: 'Employee' }
 ];
 
 const ACTION_OPTIONS = [
@@ -32,6 +37,7 @@ const ACTION_OPTIONS = [
   { value: 'EMPLOYEE_BULK_UPDATE', label: 'Bulk Employee ID / LWD update' },
   { value: 'ROLE_DETAILS_SET', label: 'Role details set' },
   { value: 'ONBOARDING_INITIATED', label: 'Onboarding initiated' },
+  { value: 'FORM_SUBMITTED', label: 'Form submitted' },
   { value: 'JOINING_STATUS_UPDATED', label: 'Joining status updated' },
   { value: 'JOINING_STATUS_CHANGE_REQUESTED', label: 'Joining status change requested' },
   { value: 'JOINING_STATUS_CHANGE_APPROVED', label: 'Joining status change approved' },
@@ -68,7 +74,8 @@ const ROLE_LABELS = {
   PAYROLL_LEAD: 'Payroll Lead',
   PROGRAM_MANAGER: 'Program Manager',
   SUPER_ADMIN: 'Super Admin',
-  PAYROLL_HEAD: 'Payroll Head'
+  PAYROLL_HEAD: 'Payroll Head',
+  EMPLOYEE: 'Employee'
 };
 
 const META_SKIP_KEYS = new Set(['changes', 'policy_change_count']);
@@ -288,9 +295,18 @@ export default function SuperAdminActivityPage() {
     setDetailLoading(false);
   };
 
+  const detailEmployeeFields = selected ? activityDetailEmployeeFields(selected) : [];
   const metadataEntries = selected
     ? Object.entries(selected.metadata && typeof selected.metadata === 'object' ? selected.metadata : {})
-        .filter(([key, value]) => !META_SKIP_KEYS.has(key) && value != null && value !== '')
+        .filter(
+          ([key, value]) =>
+            !META_SKIP_KEYS.has(key) &&
+            key !== 'employee_ids' &&
+            key !== 'employee_name' &&
+            key !== 'emp_code' &&
+            value != null &&
+            value !== ''
+        )
     : [];
 
   return (
@@ -381,6 +397,11 @@ export default function SuperAdminActivityPage() {
                 >
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-semibold text-slate-900">{row.summary}</p>
+                    {formatActivityEmployeesSummary(row.employees) ? (
+                      <p className="mt-1 text-xs text-slate-700">
+                        {formatActivityEmployeesSummary(row.employees)}
+                      </p>
+                    ) : null}
                     <p className="mt-1 text-xs text-slate-500">
                       {[row.actor_name || 'Unknown', roleLabel(row.actor_role), actionLabel(row.action)]
                         .filter(Boolean)
@@ -481,10 +502,18 @@ export default function SuperAdminActivityPage() {
                 )}
             </div>
 
-            {metadataEntries.length > 0 && (
+            {(detailEmployeeFields.length > 0 || metadataEntries.length > 0) && (
               <div className="mt-5 border-t border-slate-100 pt-4">
                 <h3 className="text-sm font-semibold text-slate-900">Other details</h3>
                 <dl className="mt-2 space-y-2 text-sm">
+                  {detailEmployeeFields.map((field) => (
+                    <div key={field.label} className="grid grid-cols-1 gap-0.5 sm:grid-cols-3 sm:gap-2">
+                      <dt className="text-slate-500">{field.label}</dt>
+                      <dd className="break-words text-slate-800 sm:col-span-2">
+                        {field.label === 'Employee ID' ? field.value : field.value || '—'}
+                      </dd>
+                    </div>
+                  ))}
                   {metadataEntries.map(([key, value]) => (
                     <div key={key} className="grid grid-cols-1 gap-0.5 sm:grid-cols-3 sm:gap-2">
                       <dt className="text-slate-500">{metaLabel(key)}</dt>

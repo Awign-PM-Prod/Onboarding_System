@@ -69,6 +69,10 @@ export default function EmployeeTable({
   showSalaryAction = false,
   onSalaryAction = null,
   salaryActionForRow = null,
+  showBankKycReupload = false,
+  onBankKycReupload = null,
+  bankKycReuploadForRow = null,
+  bankKycReuploadDisabled = false,
   showJoiningStatus = false,
   joiningStatusCellRenderer = null,
   showStatusColumn = true,
@@ -193,6 +197,9 @@ export default function EmployeeTable({
               >
                 {reviewColumnLabel}
               </th>
+            )}
+            {showBankKycReupload && (
+              <th className={`${thSticky} px-4 py-2 text-left font-medium`}>Re-upload Bank KYC</th>
             )}
             {showPayrollReturnedActions && (
               <th className={`${thSticky} px-4 py-2 text-left font-medium`}>Payroll Lead note</th>
@@ -392,6 +399,22 @@ export default function EmployeeTable({
                       >
                         {showReviewTextCta && <span>Review</span>}
                         <IconEye className="h-5 w-5" />
+                      </button>
+                    ) : (
+                      <span className="text-slate-400">-</span>
+                    )}
+                  </td>
+                )}
+                {showBankKycReupload && (
+                  <td className="border-b border-slate-100 px-4 py-3">
+                    {typeof bankKycReuploadForRow === 'function' && bankKycReuploadForRow(r) ? (
+                      <button
+                        type="button"
+                        onClick={() => onBankKycReupload?.(r)}
+                        disabled={Boolean(bankKycReuploadDisabled)}
+                        className="rounded border border-slate-300 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Re-upload
                       </button>
                     ) : (
                       <span className="text-slate-400">-</span>
