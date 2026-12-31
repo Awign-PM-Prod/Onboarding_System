@@ -21,6 +21,11 @@ import {
   rowsFromMatrix
 } from '../utils/bulkEmployeeUpdateCore.js';
 import { statusFromExitCode } from '../utils/attendanceLwd.js';
+import {
+  canPmAddEmployeeId,
+  employeeIdError,
+  normalizeEmployeeId
+} from '../utils/pmEmployeeId.js';
 import { applyAttendanceRowChanges, canUserEditSheet, removeEmployeesFromLaterSheets } from './attendance.js';
 import { invokeResendEmail } from '../utils/sendEmail.js';
 import { logMailSendEvents } from '../utils/mailSendEvents.js';
@@ -3394,6 +3399,86 @@ router.post('/joining-status/bulk', async (req, res, next) => {
       employee_ids: updatedIds,
       failed
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/employees/:id/employee-id { client_id, emp_code }
+// Program Manager may add Employee ID once, after PM approval. Later edits stay on Joined / bulk update.
+router.post('/:id/employee-id', async (req, res, next) => {
+  try {
+    const employeeId = req.params.id;
+    const clientId = String(req.body?.client_id ?? '').trim();
+    const empCode = normalizeEmployeeId(req.body?.emp_code);
+    if (!clientId) return res.status(400).json({ error: 'client_id is required.' });
+    const formatError = employeeIdError(empCode);
+    if (formatError) return res.status(400).json({ error: formatError });
+
+    const ownedPm = await fetchProgramManagerOwnedClient(req, clientId);
+    if (!ownedPm) return res.status(403).json({ error: 'Not authorized for this client' });
+    if (req.user.role !== 'PROGRAM_MANAGER') {
+      return res.status(403).json({ error: 'Only the Program Manager can add Employee ID here.' });
+    }
+
+    const { data: row, error: empErr } = await supabaseAdmin
+      .from('employees')
+      .select('id, client_id, name, emp_code')
+      .eq('id', employeeId)
+      .eq('client_id', clientId)
+      .maybeSingle();
+    if (empErr) throw empErr;
+    if (!row) return res.status(404).json({ error: 'Employee not found for this client' });
+
+    const { data: form, error: formErr } = await supabaseAdmin
+      .from('job_app_form')
+      .select('review_status')
+      .eq('employee_id', employeeId)
+      .maybeSingle();
+    if (formErr) throw formErr;
+    if (!canPmAddEmployeeId({
+      role: req.user.role,
+      reviewStatus: form?.review_status,
+      empCode: row.emp_code
+    })) {
+      if (normalizeEmployeeId(row.emp_code)) {
+        return res.status(400).json({ error: 'Employee ID is already set and cannot be changed here.' });
+      }
+      return res.status(400).json({ error: 'Employee ID can be added only after PM approval.' });
+    }
+
+    const availability = await assertEmpCodeAvailable(empCode, { excludeEmployeeId: row.id });
+    if (!availability.ok) {
+      return res.status(availability.status || 400).json({ error: availability.error });
+    }
+
+    const { data: updated, error: upErr } = await supabaseAdmin
+      .from('employees')
+      .update({ emp_code: availability.empCode, updated_at: new Date().toISOString() })
+      .eq('id', row.id)
+      .eq('client_id', clientId)
+      .select('id, name, emp_code')
+      .maybeSingle();
+    if (upErr) {
+      if (String(upErr.message ?? '').toLowerCase().includes('emp_code') || upErr.code === '23505') {
+        return res.status(409).json({ error: `emp_code "${availability.empCode}" already exists` });
+      }
+      throw upErr;
+    }
+    if (!updated) {
+      return res.status(409).json({ error: 'Employee ID is already set and cannot be changed here.' });
+    }
+
+    await logOrgActivityFromReq(req, {
+      action: 'EMPLOYEE_ID_UPDATED',
+      entityType: 'employee',
+      entityId: row.id,
+      clientId,
+      summary: `Employee ID of ${updated.name || row.name || 'employee'} set to ${updated.emp_code}`,
+      metadata: { from: null, to: updated.emp_code }
+    });
+
+    return res.json({ employee: updated });
   } catch (err) {
     next(err);
   }

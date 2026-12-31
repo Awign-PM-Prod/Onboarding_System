@@ -9,6 +9,8 @@ import {
   activityDetailEmployeeFields,
   formatActivityEmployeesSummary
 } from '../lib/activityLogEmployees';
+import { activityExportPlan } from '../lib/activityLogExport';
+import ActivityLogDownloadRange from '../components/ActivityLogDownloadRange';
 
 const ACTOR_ROLES = [
   { value: '', label: 'All roles' },
@@ -193,6 +195,10 @@ export default function SuperAdminActivityPage() {
   const [preset, setPreset] = useState('');
   const [appliedCustomFrom, setAppliedCustomFrom] = useState('');
   const [appliedCustomTo, setAppliedCustomTo] = useState('');
+  const [exportFrom, setExportFrom] = useState('');
+  const [exportTo, setExportTo] = useState('');
+  const [exportWarning, setExportWarning] = useState('');
+  const [exporting, setExporting] = useState(false);
 
   const [selected, setSelected] = useState(null);
   const [detailChanges, setDetailChanges] = useState([]);
@@ -246,6 +252,44 @@ export default function SuperAdminActivityPage() {
   useEffect(() => {
     load({ append: false });
   }, [load]);
+
+  const downloadLogs = async ({ exportAll = false } = {}) => {
+    const plan = activityExportPlan({
+      from: exportFrom,
+      to: exportTo,
+      actorRole,
+      action,
+      exportAll
+    });
+    if (!plan.ok) {
+      setExportWarning(plan.warning);
+      return;
+    }
+    setExporting(true);
+    setExportWarning('');
+    setError('');
+    try {
+      const blob = await api.downloadSuperAdminActivity({
+        from: plan.from,
+        to: plan.to,
+        exportAll: plan.exportAll,
+        action: plan.action || undefined,
+        actor_role: plan.actor_role || undefined
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'activity-logs.csv';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err.message || 'Could not download activity logs.');
+    } finally {
+      setExporting(false);
+    }
+  };
 
   const openDetail = async (row) => {
     setSelected(row);
@@ -366,6 +410,56 @@ export default function SuperAdminActivityPage() {
           onCustomError={(message) => setError(message)}
         />
       </div>
+
+      <div className="mb-5 flex flex-wrap items-center gap-2">
+        <ActivityLogDownloadRange
+          from={exportFrom}
+          to={exportTo}
+          onApply={(nextFrom, nextTo) => {
+            setError('');
+            setExportWarning('');
+            setExportFrom(nextFrom);
+            setExportTo(nextTo);
+          }}
+          onClear={() => {
+            setExportFrom('');
+            setExportTo('');
+            setExportWarning('');
+          }}
+          onError={(message) => setError(message)}
+        />
+        <button
+          type="button"
+          onClick={() => downloadLogs()}
+          disabled={exporting}
+          className="rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+        >
+          {exporting ? 'Downloading…' : 'Download logs'}
+        </button>
+      </div>
+
+      {exportWarning && (
+        <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+          <p>{exportWarning}</p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setExportWarning('')}
+              className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-medium text-amber-900 hover:bg-amber-100"
+            >
+              Choose a time window
+            </button>
+            <button
+              type="button"
+              onClick={() => downloadLogs({ exportAll: true })}
+              disabled={exporting}
+              className="rounded-lg bg-amber-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-800 disabled:opacity-50"
+            >
+              Export all logs
+            </button>
+          </div>
+        </div>
+      )}
 
       {loading && (
         <div className="rounded-xl border border-slate-200 bg-white p-10 text-center text-slate-500 shadow-sm">

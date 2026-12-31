@@ -6,6 +6,33 @@
  */
 import { EMPLOYEE_DUMP_HEADERS, buildEmployeeDumpRow, excelSafeCsvCell } from './employeeDump.js';
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function splitClientIds(raw) {
+  return String(raw ?? '')
+    .split(',')
+    .map((id) => id.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Read ?client_id= or ?client_ids=a,b.
+ * No filter → { clientIds: null } (every client in the caller's scope).
+ * Invalid or empty client_ids → { error }.
+ */
+export function parseMasterReportClientFilter(query = {}) {
+  if (query.client_ids != null) {
+    const clientIds = [...new Set(splitClientIds(query.client_ids))];
+    if (clientIds.length === 0) return { error: 'Select at least one client.' };
+    if (clientIds.some((id) => !UUID_RE.test(id))) return { error: 'Invalid client id.' };
+    return { clientIds };
+  }
+  const single = String(query.client_id ?? '').trim();
+  if (!single) return { clientIds: null };
+  if (!UUID_RE.test(single)) return { error: 'Invalid client id.' };
+  return { clientIds: [single] };
+}
+
 const BASE_HEADERS = [
   'client_name',
   'contract_code',
@@ -63,9 +90,20 @@ export function buildMasterReportRow({ employee, client, form, assignment }) {
   return row;
 }
 
+/** Boolean flags are written as Yes/No so Excel does not show TRUE/FALSE. */
+export function csvYesNo(value) {
+  if (value === true || value === false) return value ? 'Yes' : 'No';
+  if (typeof value === 'string') {
+    const s = value.trim().toLowerCase();
+    if (s === 'true') return 'Yes';
+    if (s === 'false') return 'No';
+  }
+  return value;
+}
+
 /** Original columns are written exactly as stored; only the added columns get Excel-safe cells. */
 function plainCsvCell(value) {
-  const s = value == null ? '' : String(value);
+  const s = value == null ? '' : String(csvYesNo(value));
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
@@ -75,7 +113,7 @@ export function buildMasterReportCsv(rows) {
     lines.push(
       [
         ...BASE_HEADERS.map((h) => plainCsvCell(row[h])),
-        ...DUMP_HEADERS_IN_REPORT.map((h) => excelSafeCsvCell(row[h]))
+        ...DUMP_HEADERS_IN_REPORT.map((h) => excelSafeCsvCell(csvYesNo(row[h])))
       ].join(',')
     );
   }

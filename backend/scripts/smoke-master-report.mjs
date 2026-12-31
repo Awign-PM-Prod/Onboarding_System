@@ -3,7 +3,8 @@ import { EMPLOYEE_DUMP_HEADERS, buildEmployeeDumpRow } from '../src/utils/employ
 import {
   MASTER_REPORT_HEADERS,
   buildMasterReportCsv,
-  buildMasterReportRow
+  buildMasterReportRow,
+  parseMasterReportClientFilter
 } from '../src/utils/masterReport.js';
 
 function check(name, fn) {
@@ -115,4 +116,46 @@ check('csv: BOM, untouched original cells, Excel-safe template cells', () => {
 
 check('csv: header only when there are no rows', () => {
   assert.equal(buildMasterReportCsv([]).trimEnd().split('\r\n').length, 1);
+});
+
+check('csv: boolean true/false cells are written as Yes/No', () => {
+  const row = buildMasterReportRow({ employee, client, form, assignment });
+  row.joining_status = true;
+  row.designation = false;
+  const csv = buildMasterReportCsv([row]);
+  assert.ok(csv.includes(',Yes,'));
+  assert.ok(csv.includes(',No,'));
+  assert.equal(csv.toLowerCase().includes('true'), false);
+  assert.equal(csv.toLowerCase().includes('false'), false);
+});
+
+const CLIENT_A = '11111111-1111-4111-8111-111111111111';
+const CLIENT_B = '22222222-2222-4222-8222-222222222222';
+
+check('no client filter means every client in scope', () => {
+  assert.deepEqual(parseMasterReportClientFilter({}), { clientIds: null });
+});
+
+check('single client_id still works', () => {
+  assert.deepEqual(parseMasterReportClientFilter({ client_id: CLIENT_A }), { clientIds: [CLIENT_A] });
+});
+
+check('client_ids selects more than one client', () => {
+  assert.deepEqual(
+    parseMasterReportClientFilter({ client_ids: `${CLIENT_A},${CLIENT_B}` }),
+    { clientIds: [CLIENT_A, CLIENT_B] }
+  );
+});
+
+check('client_ids wins over client_id and drops duplicates', () => {
+  assert.deepEqual(
+    parseMasterReportClientFilter({ client_id: CLIENT_A, client_ids: `${CLIENT_B}, ${CLIENT_B}` }),
+    { clientIds: [CLIENT_B] }
+  );
+});
+
+check('empty or invalid client filters are rejected', () => {
+  assert.equal(parseMasterReportClientFilter({ client_ids: '' }).error, 'Select at least one client.');
+  assert.equal(parseMasterReportClientFilter({ client_ids: 'not-a-uuid' }).error, 'Invalid client id.');
+  assert.equal(parseMasterReportClientFilter({ client_id: 'bad' }).error, 'Invalid client id.');
 });

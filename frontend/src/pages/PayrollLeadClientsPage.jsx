@@ -12,11 +12,12 @@ import ClientStatusFilter from '../components/ClientStatusFilter';
 import GlobalSearch from '../components/GlobalSearch';
 import { isClientActive, matchesClientStatusFilter } from '../lib/clientStatus';
 import {
-  kycDownloadErrorMessage,
-  kycZipFilename,
-  withDownloadingId,
-  withoutDownloadingId
-} from '../lib/kycZip';
+  allVisibleSelected,
+  masterReportDownloadPlan,
+  selectVisibleClients,
+  toggleClientId,
+  untickAllClients
+} from '../lib/masterReportSelection';
 
 function downloadBlob(blob, filename) {
   const url = URL.createObjectURL(blob);
@@ -80,34 +81,6 @@ const ROW_BTN_NEUTRAL = `${ROW_BTN_BASE} border-slate-300 bg-white text-slate-70
 const ROW_BTN_DANGER = `${ROW_BTN_BASE} border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100`;
 const ROW_BTN_SUCCESS = `${ROW_BTN_BASE} border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100`;
 
-function DownloadIcon({ spinning = false }) {
-  if (spinning) {
-    return (
-      <svg viewBox="0 0 24 24" fill="none" className="h-4 w-4 animate-spin" aria-hidden>
-        <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth={2} opacity={0.25} />
-        <path d="M21 12a9 9 0 00-9-9" stroke="currentColor" strokeWidth={2} strokeLinecap="round" />
-      </svg>
-    );
-  }
-  return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.8}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      className="h-4 w-4"
-      aria-hidden
-    >
-      <path d="M12 3v12" />
-      <path d="M7.5 10.5L12 15l4.5-4.5" />
-      <path d="M4.5 16.5v2.25A1.75 1.75 0 006.25 20.5h11.5a1.75 1.75 0 001.75-1.75V16.5" />
-    </svg>
-  );
-}
-
 function PencilIcon() {
   return (
     <svg
@@ -156,9 +129,10 @@ export default function PayrollLeadClientsPage() {
   const [sortKey, setSortKey] = useState('');
   const [sortDir, setSortDir] = useState('asc');
   const [exportingId, setExportingId] = useState(null);
-  const [kycDownloadingIds, setKycDownloadingIds] = useState([]);
   const [showImport, setShowImport] = useState(false);
   const [downloadingMaster, setDownloadingMaster] = useState(false);
+  const [selectedClientIds, setSelectedClientIds] = useState(() => new Set());
+  const [masterSelectWarning, setMasterSelectWarning] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [statusTarget, setStatusTarget] = useState(null);
   const [statusSaving, setStatusSaving] = useState(false);
@@ -202,12 +176,27 @@ export default function PayrollLeadClientsPage() {
   };
 
   const handleDownloadMaster = async () => {
+    const plan = masterReportDownloadPlan(selectedClientIds);
+    if (!plan.ok) {
+      setMasterSelectWarning(plan.warning);
+      setActionError('');
+      return;
+    }
     setDownloadingMaster(true);
     setActionError('');
+    setMasterSelectWarning('');
     try {
-      // Super Admin gets every client; a Payroll Lead gets only their allocated clients (server-side).
-      const blob = await api.downloadMasterReport();
-      downloadBlob(blob, isSuperAdminWorkspace ? 'master-report-all-clients.csv' : 'master-report-my-clients.csv');
+      const blob = await api.downloadMasterReport(plan.clientIds);
+      const selectedClients = clients.filter((c) => selectedClientIds.has(c.id));
+      const allClientsSelected = clients.length > 0 && clients.every((c) => selectedClientIds.has(c.id));
+      let filename = 'master-report-selected-clients.csv';
+      if (allClientsSelected) {
+        filename = isSuperAdminWorkspace ? 'master-report-all-clients.csv' : 'master-report-my-clients.csv';
+      } else if (selectedClients.length === 1) {
+        const safeName = (selectedClients[0].client_name || 'client').replace(/[^\w-]+/g, '_').slice(0, 40);
+        filename = `master-report-${safeName}.csv`;
+      }
+      downloadBlob(blob, filename);
     } catch (err) {
       setActionError(err.message || 'Could not download master report.');
     } finally {
@@ -232,19 +221,6 @@ export default function PayrollLeadClientsPage() {
   useEffect(() => {
     load();
   }, []);
-
-  const downloadKyc = async (client) => {
-    setKycDownloadingIds((ids) => withDownloadingId(ids, client.id));
-    setActionError('');
-    try {
-      const blob = await api.downloadClientKycZip(client.id);
-      downloadBlob(blob, kycZipFilename(client.client_name || client.contract_code));
-    } catch (err) {
-      setActionError(kycDownloadErrorMessage(err));
-    } finally {
-      setKycDownloadingIds((ids) => withoutDownloadingId(ids, client.id));
-    }
-  };
 
   const exportClient = async (client) => {
     setExportingId(client.id);
@@ -292,6 +268,15 @@ export default function PayrollLeadClientsPage() {
       return 0;
     });
 
+  const visibleClientIds = filtered.map((c) => c.id);
+  const visibleAllSelected = allVisibleSelected(selectedClientIds, visibleClientIds);
+  const selectedCount = selectedClientIds.size;
+
+  const updateSelection = (next) => {
+    setSelectedClientIds(next);
+    if (next.size > 0) setMasterSelectWarning('');
+  };
+
   return (
     <main className="mx-auto max-w-screen-2xl px-4 py-6 sm:px-6 sm:py-8">
       <div className="mb-6 flex flex-wrap items-start justify-between gap-4">
@@ -317,16 +302,14 @@ export default function PayrollLeadClientsPage() {
             />
           </div>
           <ClientStatusFilter value={statusFilter} onChange={setStatusFilter} />
-          {(
-            <button
-              type="button"
-              onClick={handleDownloadMaster}
-              disabled={downloadingMaster || loading}
-              className={ACTION_BTN_SECONDARY}
-            >
-              {downloadingMaster ? 'Downloading…' : 'Master report'}
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={handleDownloadMaster}
+            disabled={downloadingMaster || loading}
+            className={ACTION_BTN_SECONDARY}
+          >
+            {downloadingMaster ? 'Downloading…' : 'Master report'}
+          </button>
           <button
             type="button"
             onClick={() => setShowImport(true)}
@@ -364,6 +347,12 @@ export default function PayrollLeadClientsPage() {
         </div>
       )}
 
+      {masterSelectWarning && (
+        <div className="mb-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+          {masterSelectWarning}
+        </div>
+      )}
+
       {success && !loading && (
         <div className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900">
           {success}
@@ -392,17 +381,57 @@ export default function PayrollLeadClientsPage() {
 
       {!loading && !error && filtered.length > 0 && (
         <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
-          <div className="flex items-center justify-between border-b border-slate-200 px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
             <h2 className="text-sm font-semibold text-slate-900">
               {search || statusFilter !== 'ALL'
                 ? `${filtered.length} result${filtered.length !== 1 ? 's' : ''}`
                 : `${clients.length} client${clients.length !== 1 ? 's' : ''}`}
+              {selectedCount > 0 && (
+                <span className="ml-2 font-normal text-slate-500">
+                  {selectedCount} selected
+                </span>
+              )}
             </h2>
+            <button
+              type="button"
+              onClick={() =>
+                updateSelection(
+                  visibleAllSelected
+                    ? untickAllClients()
+                    : selectVisibleClients(selectedClientIds, visibleClientIds)
+                )
+              }
+              className="text-sm font-medium text-indigo-700 hover:underline"
+            >
+              {visibleAllSelected ? 'Untick all' : 'Select all'}
+            </button>
           </div>
           <div className="overflow-x-auto">
             <table className="min-w-full text-sm">
               <thead className="bg-slate-50 text-slate-600">
                 <tr>
+                  <th className="w-10 px-3 py-2.5 text-left font-medium">
+                    <input
+                      type="checkbox"
+                      checked={visibleAllSelected}
+                      ref={(el) => {
+                        if (el) {
+                          el.indeterminate =
+                            !visibleAllSelected &&
+                            visibleClientIds.some((id) => selectedClientIds.has(id));
+                        }
+                      }}
+                      onChange={() =>
+                        updateSelection(
+                          visibleAllSelected
+                            ? untickAllClients()
+                            : selectVisibleClients(selectedClientIds, visibleClientIds)
+                        )
+                      }
+                      aria-label={visibleAllSelected ? 'Untick all clients' : 'Select all visible clients'}
+                      className="h-4 w-4 rounded border-slate-300 text-indigo-600"
+                    />
+                  </th>
                   <th className="px-3 py-2.5 text-left font-medium">Client</th>
                   <th className="px-3 py-2.5 text-left font-medium">Status</th>
                   <th className="px-3 py-2.5 text-left font-medium">Entity</th>
@@ -446,6 +475,15 @@ export default function PayrollLeadClientsPage() {
                     key={c.id}
                     className={isClientActive(c) ? 'hover:bg-slate-50' : 'bg-slate-50/60 hover:bg-slate-100/60'}
                   >
+                    <td className="px-3 py-3">
+                      <input
+                        type="checkbox"
+                        checked={selectedClientIds.has(c.id)}
+                        onChange={() => updateSelection(toggleClientId(selectedClientIds, c.id))}
+                        aria-label={`Select ${c.client_name || c.contract_code || 'client'}`}
+                        className="h-4 w-4 rounded border-slate-300 text-indigo-600"
+                      />
+                    </td>
                     <td className="px-3 py-3">
                       <Link
                         to={paths.client(c.id, 'dashboard')}
@@ -516,18 +554,6 @@ export default function PayrollLeadClientsPage() {
                         >
                           {exportingId === c.id ? 'Exporting…' : 'Export'}
                         </button>
-                        {(
-                          <button
-                            type="button"
-                            onClick={() => downloadKyc(c)}
-                            disabled={kycDownloadingIds.includes(c.id)}
-                            title="Download KYC documents (PL-approved employees)"
-                            aria-label={`Download KYC documents for ${c.client_name}`}
-                            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-slate-300 bg-white text-slate-600 shadow-sm hover:bg-slate-50 hover:text-indigo-700 disabled:opacity-60"
-                          >
-                            <DownloadIcon spinning={kycDownloadingIds.includes(c.id)} />
-                          </button>
-                        )}
                         <Link
                           to={paths.clientEdit(c.id)}
                           title="Edit client"

@@ -426,6 +426,14 @@ export const api = {
         joining_actual_date: joiningActualDate || null
       })
     }),
+  setEmployeeId: ({ clientId, employeeId, empCode }) =>
+    request(`/api/employees/${encodeURIComponent(employeeId)}/employee-id`, {
+      method: 'POST',
+      body: JSON.stringify({
+        client_id: clientId,
+        emp_code: empCode
+      })
+    }),
   setJoiningStatus: ({ clientId, employeeId, joiningStatus, joiningActualDate, empCode }) =>
     request(`/api/employees/${encodeURIComponent(employeeId)}/joining-status`, {
       method: 'POST',
@@ -729,10 +737,18 @@ export const api = {
   listSuperAdminClients: () => request('/api/super-admin/clients'),
   getSuperAdminClientEmployees: (clientId) =>
     request(`/api/super-admin/clients/${encodeURIComponent(clientId)}/employees`),
-  /** Super Admin: every client; Payroll Lead: allocated clients only. */
-  downloadMasterReport: (clientId) => {
-    const q = clientId ? `?client_id=${encodeURIComponent(clientId)}` : '';
-    return fileRequest(`/api/reports/master-report${q}`, {}, EMPLOYEE_DUMP_TIMEOUT_MS);
+  /** Super Admin: every client; Payroll Lead: allocated clients only. Pass one id or several. */
+  downloadMasterReport: (clientIdOrIds) => {
+    const q = new URLSearchParams();
+    if (Array.isArray(clientIdOrIds)) {
+      const ids = clientIdOrIds.filter(Boolean);
+      if (ids.length === 1) q.set('client_id', ids[0]);
+      else if (ids.length > 1) q.set('client_ids', ids.join(','));
+    } else if (clientIdOrIds) {
+      q.set('client_id', clientIdOrIds);
+    }
+    const qs = q.toString();
+    return fileRequest(`/api/reports/master-report${qs ? `?${qs}` : ''}`, {}, EMPLOYEE_DUMP_TIMEOUT_MS);
   },
   /** PL-approved employees of the chosen clients ([] = all) for the Employee Dump picker. */
   listEmployeeDumpEmployees: ({ clientIds = [], status } = {}) => {
@@ -764,6 +780,16 @@ export const api = {
       {},
       KYC_ZIP_TIMEOUT_MS
     );
+  },
+  downloadSuperAdminActivity: ({ from, to, exportAll, action, actor_role } = {}) => {
+    const q = new URLSearchParams();
+    if (exportAll) q.set('export_all', '1');
+    if (from) q.set('from', from);
+    if (to) q.set('to', to);
+    if (action) q.set('action', action);
+    if (actor_role) q.set('actor_role', actor_role);
+    const qs = q.toString();
+    return fileRequest(`/api/super-admin/activity/export${qs ? `?${qs}` : ''}`, {}, 120000);
   },
   listSuperAdminActivity: ({ limit = 50, cursor, client_id, action, actor_role, from, to } = {}) => {
     const q = new URLSearchParams();

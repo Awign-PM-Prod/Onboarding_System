@@ -41,7 +41,12 @@ import {
   parseEmployeeDumpBody,
   parseEmployeeDumpQuery
 } from '../utils/employeeDump.js';
-import { buildMasterReportCsv, buildMasterReportRow } from '../utils/masterReport.js';
+import { buildMasterReportCsv, buildMasterReportRow, parseMasterReportClientFilter } from '../utils/masterReport.js';
+import {
+  buildActivityLogCsv,
+  buildActivityLogExportRow,
+  parseActivityExportWindow
+} from '../utils/activityLogExport.js';
 import {
   KYC_DOCUMENT_FIELDS,
   createDrainWaiter,
@@ -467,26 +472,30 @@ router.get('/clients/:id/employees', async (req, res, next) => {
 });
 
 /** Clients a Super Admin (all) or Payroll Lead (allocated) may download from; sends 403 and returns undefined otherwise. */
-async function reportClientScope(req, res, clientId) {
+async function reportClientScope(req, res, clientIds) {
   const scope = await leadClientScope({ id: req.user.id, role: req.user.role });
   if (scope && scope.length === 0) {
     res.status(403).json({ error: 'No clients are allocated to you yet. Ask a Super Admin to allocate clients.' });
     return undefined;
   }
-  if (scope && clientId && !scope.includes(clientId)) {
+  const requested = Array.isArray(clientIds) ? clientIds : clientIds ? [clientIds] : [];
+  if (scope && requested.some((clientId) => clientId && !scope.includes(clientId))) {
     res.status(403).json({ error: NOT_ALLOCATED_ERROR });
     return undefined;
   }
   return scope;
 }
 
-// GET /api/super-admin/master-report?client_id=  (also /api/reports/master-report for Payroll Leads)
+// GET /api/super-admin/master-report?client_id=&client_ids=  (also /api/reports/master-report for Payroll Leads)
 // Every employee regardless of PM / PL approval: the original columns plus the 33 Employee Dump columns.
 // A Payroll Lead gets only their allocated clients.
 export async function masterReportHandler(req, res, next) {
   try {
-    const filterClientId = String(req.query.client_id ?? '').trim() || null;
-    const scope = await reportClientScope(req, res, filterClientId);
+    const parsed = parseMasterReportClientFilter(req.query);
+    if (parsed.error) return res.status(400).json({ error: parsed.error });
+    const filterClientIds = parsed.clientIds;
+    const filterClientId = filterClientIds?.length === 1 ? filterClientIds[0] : null;
+    const scope = await reportClientScope(req, res, filterClientIds);
     if (scope === undefined) return;
 
     const clients = await fetchAllRows(() => {
@@ -496,7 +505,7 @@ export async function masterReportHandler(req, res, next) {
           'id, client_name, contract_code, state, contract_end_date, program_manager:program_manager_id(name)'
         )
         .order('id', { ascending: true });
-      if (filterClientId) q = q.eq('id', filterClientId);
+      if (filterClientIds) q = q.in('id', filterClientIds);
       else if (scope) q = q.in('id', scope);
       return q;
     });
@@ -511,7 +520,7 @@ export async function masterReportHandler(req, res, next) {
         .select(`${EMPLOYEE_DUMP_EMPLOYEE_COLUMNS}, emp_code, pay_type, ctc_type, ctc_value`)
         .order('created_at', { ascending: false })
         .order('id', { ascending: true });
-      if (filterClientId) return q.eq('client_id', filterClientId);
+      if (filterClientIds) return q.in('client_id', filterClientIds);
       return scope ? q.in('client_id', scope) : q.not('client_id', 'is', null);
     });
     const employeeIds = employees.map((e) => e.id);
@@ -553,12 +562,14 @@ export async function masterReportHandler(req, res, next) {
       entityType: 'employees',
       clientId: filterClientId,
       summary: `Downloaded master report (${rows.length} rows)`,
-      metadata: { row_count: rows.length }
+      metadata: { row_count: rows.length, client_ids: filterClientIds }
     });
 
     const filename = filterClientId
       ? `master-report-${filterClientId.slice(0, 8)}.csv`
-      : 'master-report-all-clients.csv';
+      : filterClientIds
+        ? 'master-report-selected-clients.csv'
+        : 'master-report-all-clients.csv';
 
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -954,6 +965,109 @@ router.get('/activity', async (req, res, next) => {
       items: attachActivityEmployees(withClients, employees),
       next_cursor: nextCursor
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+function pickNearestPolicyLog(entries, activityRow) {
+  if (!Array.isArray(entries) || entries.length === 0) return null;
+  const targetMs = new Date(activityRow.created_at).getTime();
+  if (!Number.isFinite(targetMs)) return entries[0];
+  let best = null;
+  let bestScore = Infinity;
+  for (const entry of entries) {
+    const entryMs = new Date(entry.created_at).getTime();
+    if (!Number.isFinite(entryMs)) continue;
+    const delta = Math.abs(entryMs - targetMs);
+    const actorBonus =
+      activityRow.actor_user_id && entry.actor_user_id === activityRow.actor_user_id ? -1 : 0;
+    const score = delta + actorBonus;
+    if (score < bestScore) {
+      bestScore = score;
+      best = entry;
+    }
+  }
+  return best;
+}
+
+// GET /api/super-admin/activity/export?from=&to=&export_all=1&actor_role=&action=
+router.get('/activity/export', async (req, res, next) => {
+  try {
+    const window = parseActivityExportWindow(req.query);
+    if (window.error) return res.status(400).json({ error: window.error });
+    const action = String(req.query.action ?? '').trim() || null;
+    const actorRole = String(req.query.actor_role ?? '').trim() || null;
+
+    const logs = await fetchAllRows(() => {
+      let query = supabaseAdmin
+        .from('org_activity_logs')
+        .select(
+          'id, created_at, actor_user_id, actor_role, actor_name, action, entity_type, entity_id, client_id, summary, metadata'
+        )
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false });
+      if (action) query = query.eq('action', action);
+      if (actorRole) query = query.eq('actor_role', actorRole);
+      if (window.fromIso) query = query.gte('created_at', window.fromIso);
+      if (window.toIso) query = query.lte('created_at', window.toIso);
+      return query;
+    });
+
+    const clientIds = [...new Set(logs.map((r) => r.client_id).filter(Boolean))];
+    const clientNameById = new Map();
+    if (clientIds.length > 0) {
+      const clients = await fetchAllRowsByIds(
+        (ids) => supabaseAdmin.from('clients').select('id, client_name').in('id', ids),
+        clientIds
+      );
+      for (const c of clients) clientNameById.set(c.id, c.client_name);
+    }
+
+    const withClients = logs.map((row) => ({
+      ...row,
+      client_name: row.client_id ? clientNameById.get(row.client_id) ?? null : null
+    }));
+    const employeeIds = [...new Set(withClients.flatMap((row) => collectActivityEmployeeIds(row)))];
+    const employees = employeeIds.length > 0 ? await fetchEmployeesForActivity(employeeIds) : [];
+    const detailed = attachActivityEmployees(withClients, employees);
+
+    const policyClientIds = [...new Set(
+      detailed
+        .filter((row) => (row.action === 'CLIENT_UPDATED' || row.action === 'POLICY_UPDATED') && row.client_id)
+        .filter((row) => !Array.isArray(row.metadata?.changes) || row.metadata.changes.length === 0)
+        .map((row) => row.client_id)
+    )];
+    const policyByClient = new Map();
+    for (const clientId of policyClientIds) {
+      const { data, error } = await supabaseAdmin
+        .from('client_policy_change_logs')
+        .select('created_at, actor_user_id, changes_json, message')
+        .eq('client_id', clientId)
+        .order('created_at', { ascending: false })
+        .limit(50);
+      if (error) throw error;
+      policyByClient.set(clientId, data ?? []);
+    }
+
+    const csvRows = detailed.map((row) => {
+      let changes = Array.isArray(row.metadata?.changes) ? row.metadata.changes : [];
+      if (
+        changes.length === 0 &&
+        (row.action === 'CLIENT_UPDATED' || row.action === 'POLICY_UPDATED') &&
+        row.client_id
+      ) {
+        const nearest = pickNearestPolicyLog(policyByClient.get(row.client_id), row);
+        changes = Array.isArray(nearest?.changes_json) ? nearest.changes_json : [];
+        if (changes.length === 0 && nearest?.message) changes = [nearest.message];
+      }
+      return buildActivityLogExportRow(row, { changes });
+    });
+
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="activity-logs-${stamp}.csv"`);
+    return res.send(buildActivityLogCsv(csvRows));
   } catch (err) {
     next(err);
   }

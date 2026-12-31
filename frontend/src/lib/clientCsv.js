@@ -59,7 +59,7 @@ export const CLIENT_CSV_HEADERS = [
 ];
 
 function boolStr(v) {
-  return v ? 'true' : 'false';
+  return v ? 'Yes' : 'No';
 }
 
 function joinList(value, sep = ';') {
@@ -350,34 +350,34 @@ export function buildClientTemplateCsv() {
     client_type: 'COMPLIANCE',
     contract_start_date: '2026-04-01',
     contract_end_date: '2027-03-31',
-    open_ended_contract: 'false',
+    open_ended_contract: 'No',
     program_manager_email: 'pm1@example.com;pm2@example.com',
     approver_pm_email: '',
-    insurance_applicable: 'false',
+    insurance_applicable: 'No',
     insurance_name: '',
     insurance_amount: '',
-    gratuity_applicable: 'false',
+    gratuity_applicable: 'No',
     designations: 'Technician:SKILLED;Supervisor:SEMI_SKILLED',
-    zone_dependency: 'false',
+    zone_dependency: 'No',
     cushion_type: '',
     cushion_value: '',
-    require_license_upload: 'true',
-    require_qualification_certificate_upload: 'true',
+    require_license_upload: 'Yes',
+    require_qualification_certificate_upload: 'Yes',
     payroll_cycle_start_day: '25',
     payroll_cycle_end_day: '24',
     week_off_presets: 'all_sundays',
     week_off_weekdays: '',
-    comp_off_applicable: 'true',
+    comp_off_applicable: 'Yes',
     comp_off_types: 'CO',
     comp_off_rule: '1',
     paid_comp_off_rule: '1',
-    nh_comp_off_applicable: 'true',
+    nh_comp_off_applicable: 'Yes',
     nh_off_rule: '2',
     nh_pay_rule: '1',
-    fh_comp_off_applicable: 'false',
+    fh_comp_off_applicable: 'No',
     fh_off_rule: '1',
     fh_pay_rule: '1',
-    incentive_applicable: 'false',
+    incentive_applicable: 'No',
     incentive_min_days: '26',
     incentive_value: '0',
     leave_sick_days: '6',
