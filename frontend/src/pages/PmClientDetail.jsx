@@ -17,6 +17,11 @@ import SearchEmployeeFilterBanner from '../components/SearchEmployeeFilterBanner
 import EditMobileModal from '../components/EditMobileModal';
 import { useSearchEmployeeFilter } from '../hooks/useSearchEmployeeFilter';
 import { api } from '../lib/api';
+import {
+  canPmAddEmployeeId,
+  joiningAsksForEmpCode,
+  showPmEmployeeIdColumn
+} from '../lib/pmEmployeeId';
 import { isClientActive } from '../lib/clientStatus';
 import { useAuth } from '../context/AuthContext';
 import { employeeOnboardingFormPath } from '../lib/onboardingFormLink';
@@ -208,6 +213,8 @@ export default function PmClientDetail() {
   const [joiningInlineStatus, setJoiningInlineStatus] = useState('');
   const [joiningInlineDate, setJoiningInlineDate] = useState('');
   const [joiningInlineEmpCode, setJoiningInlineEmpCode] = useState('');
+  const [employeeIdDraftById, setEmployeeIdDraftById] = useState({});
+  const [savingEmployeeId, setSavingEmployeeId] = useState(null);
   const [joiningInlineLoading, setJoiningInlineLoading] = useState(false);
   const [extendDojModalEmployee, setExtendDojModalEmployee] = useState(null);
   const [extendDojReason, setExtendDojReason] = useState('');
@@ -1251,8 +1258,10 @@ export default function PmClientDetail() {
 
   const saveInlineJoiningEdit = async (row) => {
     if (!joiningInlineStatus) return;
-    const needsEmpCode =
-      joiningInlineStatus === 'JOINED' || joiningInlineStatus === 'JOINED_OTHER_DATE';
+    const needsEmpCode = joiningAsksForEmpCode({
+      joiningStatus: joiningInlineStatus,
+      empCode: row.emp_code
+    });
     if (joiningInlineStatus === 'JOINED_OTHER_DATE' && !joiningInlineDate) {
       setError('Please select a date for "Joined on other date".');
       return;
@@ -1477,6 +1486,61 @@ export default function PmClientDetail() {
     [pmClients, id]
   );
 
+  const saveEmployeeId = async (row) => {
+    const empCode = String(employeeIdDraftById[row.id] ?? '').trim();
+    if (!empCode) {
+      setError('Employee ID is required.');
+      return;
+    }
+    setSavingEmployeeId(row.id);
+    setError(null);
+    try {
+      const res = await api.setEmployeeId({ clientId: id, employeeId: row.id, empCode });
+      if (!res?.employee) throw new Error('Could not save Employee ID.');
+      setEmployeeIdDraftById((prev) => {
+        const next = { ...prev };
+        delete next[row.id];
+        return next;
+      });
+      setToast(`Employee ID saved for ${row.name}.`);
+      setTimeout(() => setToast(null), 3000);
+      await loadAll();
+    } catch (err) {
+      setError(err.message || 'Could not save Employee ID.');
+    } finally {
+      setSavingEmployeeId(null);
+    }
+  };
+
+  const renderEmployeeIdCell = (row) => {
+    const existing = String(row.emp_code ?? '').trim();
+    if (existing) return existing;
+    if (!canPmAddEmployeeId(row)) return <span className="text-slate-400">-</span>;
+    const draft = employeeIdDraftById[row.id] ?? '';
+    return (
+      <div className="flex items-center gap-1.5">
+        <input
+          type="text"
+          value={draft}
+          onChange={(e) =>
+            setEmployeeIdDraftById((prev) => ({ ...prev, [row.id]: e.target.value }))
+          }
+          placeholder="Employee ID"
+          aria-label={`Employee ID for ${row.name}`}
+          className="w-[7.5rem] rounded border border-slate-300 px-2 py-1 text-xs"
+        />
+        <button
+          type="button"
+          onClick={() => saveEmployeeId(row)}
+          disabled={savingEmployeeId === row.id}
+          className="rounded border border-slate-300 px-2.5 py-1 text-xs text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+        >
+          {savingEmployeeId === row.id ? 'Saving…' : 'Add'}
+        </button>
+      </div>
+    );
+  };
+
   const renderJoiningStatusCell = (row, defaultLabel) => {
     const status = String(row.joining_status ?? '').trim().toUpperCase();
     const inTestingEmployees = activeTab === 'testing' && testingSubtab === 'employees';
@@ -1612,16 +1676,20 @@ export default function PmClientDetail() {
       : String(row.emp_code ?? '').trim();
     const persistedDate = String(row.joining_actual_date ?? '').trim();
     const persistedEmpCode = String(row.emp_code ?? '').trim();
-    const needsEmpCodeForCurrent =
+    const needsEmpCodeForCurrent = joiningAsksForEmpCode({
+      joiningStatus: currentValue,
+      empCode: persistedEmpCode
+    });
+    const joinedStatusSelected =
       currentValue === 'JOINED' || currentValue === 'JOINED_OTHER_DATE';
     const shouldShowJoinedSave =
-      needsEmpCodeForCurrent &&
-      Boolean(String(currentEmpCode ?? '').trim()) &&
+      joinedStatusSelected &&
+      (!needsEmpCodeForCurrent || Boolean(String(currentEmpCode ?? '').trim())) &&
       (currentValue === 'JOINED_OTHER_DATE' || Boolean(currentDate) || currentValue === 'JOINED') &&
       (
         status !== currentValue ||
         (currentValue === 'JOINED_OTHER_DATE' && currentDate !== persistedDate) ||
-        String(currentEmpCode ?? '').trim() !== persistedEmpCode
+        (needsEmpCodeForCurrent && String(currentEmpCode ?? '').trim() !== persistedEmpCode)
       );
     const allowedOptions = ['JOINED', 'NOT_JOINED', 'JOINED_OTHER_DATE', 'JOINED_ABSCONDED'];
     const dedupedOptions = Array.from(new Set(allowedOptions));
@@ -2530,6 +2598,12 @@ export default function PmClientDetail() {
           showApprovedForPmApproved
           showPlApprovedForPayrollApproved
           showRequestCorrectionForReview={activeTab === 'testing' && testingSubtab === 'employees'}
+          showEmployeeIdAction={showPmEmployeeIdColumn({
+            role: profile?.role,
+            tab: activeTab,
+            subtab: testingSubtab
+          })}
+          employeeIdCellRenderer={renderEmployeeIdCell}
           showJoiningStatus={activeTab === 'pl_reviewed' || (activeTab === 'testing' && testingSubtab === 'employees')}
           showOfferLetter={activeTab === 'pl_reviewed' && plReviewedSubtab === 'approved'}
           offerLetterClientId={id}

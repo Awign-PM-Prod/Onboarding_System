@@ -75,6 +75,8 @@ export default function EmployeeTable({
   bankKycReuploadDisabled = false,
   showJoiningStatus = false,
   joiningStatusCellRenderer = null,
+  showEmployeeIdAction = false,
+  employeeIdCellRenderer = null,
   showStatusColumn = true,
   statusColumnLabel = 'Status',
   statusForRow = null,
@@ -215,6 +217,11 @@ export default function EmployeeTable({
             )}
             {showOfferLetter && (
               <th className={`${thSticky} min-w-[13rem] px-4 py-2 text-left font-medium`}>Offer Letter</th>
+            )}
+            {showEmployeeIdAction && (
+              <th className={`${thSticky} min-w-[12rem] whitespace-nowrap px-4 py-2 text-left font-medium`}>
+                Employee ID
+              </th>
             )}
             {showJoiningStatus && (
               <th className={`${thSticky} min-w-[28rem] whitespace-nowrap px-4 py-2 text-left font-medium`}>
@@ -490,6 +497,11 @@ export default function EmployeeTable({
                 {showOfferLetter && (
                   <td className="border-b border-slate-100 px-4 py-3">
                     <OfferLetterCell row={r} clientId={offerLetterClientId} onChanged={onOfferLetterChanged} />
+                  </td>
+                )}
+                {showEmployeeIdAction && (
+                  <td className="whitespace-nowrap border-b border-slate-100 px-4 py-3 text-slate-700">
+                    {employeeIdCellRenderer ? employeeIdCellRenderer(r) : (r.emp_code || '—')}
                   </td>
                 )}
                 {showJoiningStatus && (

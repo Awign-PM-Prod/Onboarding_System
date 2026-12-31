@@ -28,10 +28,12 @@
     "smoke:pm-allocation": "node scripts/smoke-pm-client-allocation.mjs",
     "smoke:communication-tracker": "node scripts/smoke-communication-tracker.mjs",
     "smoke:activity-logs": "node scripts/smoke-activity-log-employees.mjs",
+    "smoke:activity-export": "node scripts/smoke-activity-log-export.mjs",
     "smoke:master-report": "node scripts/smoke-master-report.mjs",
     "smoke:kyc-zip": "node scripts/smoke-kyc-zip.mjs",
     "smoke:bank-doc-download": "node scripts/smoke-bank-doc-download.mjs",
     "smoke:pm-bank-reupload": "node scripts/smoke-pm-bank-doc-reupload.mjs",
+    "smoke:pm-employee-id": "node scripts/smoke-pm-employee-id.mjs",
     "smoke:aadhaar-name": "node scripts/smoke-aadhaar-name-sync.mjs",
     "smoke:pl-scope": "node scripts/smoke-pl-client-scope.mjs",
     "smoke:bulk-employee-update": "node scripts/smoke-bulk-employee-update.mjs"

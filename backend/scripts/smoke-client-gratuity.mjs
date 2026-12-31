@@ -14,5 +14,10 @@ assert.deepEqual(
 assert.ok(CLIENT_CSV_HEADERS.includes('gratuity_applicable'));
 assert.equal(csvRowToClientPayload({ client_name: 'A' }).gratuity_applicable, false);
 assert.equal(csvRowToClientPayload({ client_name: 'A', gratuity_applicable: 'true' }).gratuity_applicable, true);
-assert.equal(clientToExportRow({ gratuity_applicable: true }).gratuity_applicable, 'true');
+assert.equal(csvRowToClientPayload({ client_name: 'A', gratuity_applicable: 'Yes' }).gratuity_applicable, true);
+assert.equal(csvRowToClientPayload({ client_name: 'A', gratuity_applicable: 'No' }).gratuity_applicable, false);
+assert.equal(clientToExportRow({ gratuity_applicable: true }).gratuity_applicable, 'Yes');
+assert.equal(clientToExportRow({ gratuity_applicable: false }).gratuity_applicable, 'No');
+assert.equal(clientToExportRow({ insurance_applicable: false }).insurance_applicable, 'No');
+assert.equal(clientToExportRow({}).require_license_upload, 'Yes');
 console.log('smoke-client-gratuity: ok');
